@@ -36,6 +36,9 @@ client_uri=unix:///Library/SwanBar/state-asan/charon.vici
 cat > "$work/gateway.conf" <<CONF
 include $prod/etc/strongswan.conf
 charon {
+  # strongSwan refuses Aggressive Mode with a PSK as a responder unless told otherwise;
+  # only this test gateway answers it. SwanBar's charon is always the initiator.
+  i_dont_care_about_security_and_use_aggressive_mode_psk = yes
   filelog {
     gateway {
       path = $work/gateway.log
@@ -236,7 +239,7 @@ for round in 1 2 3; do
   expect "round $round: IKE SA established" grep -q ESTABLISHED <<< "$sas"
   expect "round $round: virtual IP from mode config" grep -q "10\.99\.0\." <<< "$sas"
   expect "round $round: CHILD_SA installed" grep -q "INSTALLED" <<< "$sas"
-  expect "round $round: rekey CHILD_SA" sudo "$swanctl" --rekey --child net --timeout 20 --uri "$client_uri"
+  expect "round $round: rekey CHILD_SA" sudo "$swanctl" --rekey --child net --uri "$client_uri"
   expect "round $round: terminate" sudo "$swanctl" --terminate --ike ci --timeout 20 --uri "$client_uri"
 done
 echo "::endgroup::"
