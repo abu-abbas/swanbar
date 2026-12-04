@@ -188,8 +188,17 @@ stop() { # piddir
   echo "::error::charon $pid didn't stop on SIGTERM"; sudo kill -KILL "$pid" || true; return 1
 }
 cleanup() {
+  local status=$?
   stop /Library/SwanBar/state-asan || true
   stop /Library/SwanBar/state || true
+  if [ "$status" -ne 0 ]; then
+    # Whatever charon printed before it stopped, and any sanitizer report it wrote.
+    for file in "$work/client.out" "$work/gateway.out" $(find "$work/asan" -type f 2>/dev/null); do
+      [ -s "$file" ] && { echo "::group::$file"; sudo tail -n 200 "$file"; echo "::endgroup::"; }
+    done
+    echo "::group::sanitized charon's libraries"; otool -L "$asan/libexec/ipsec/charon" || true
+    otool -l "$asan/libexec/ipsec/charon" | grep -A2 LC_RPATH || true; echo "::endgroup::"
+  fi
 }
 trap cleanup EXIT
 
