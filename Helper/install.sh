@@ -133,20 +133,43 @@ check_permissions() {
 
 # --- 1. Skeleton -----------------------------------------------------------------------
 
-# A /Library/SwanBar that isn't wholly root's could only have been made by someone else to
-# plant files. Set it aside untouched rather than use anything in it.
-if [ -L "$root" ] || { [ -e "$root" ] && [ -n "$(find "$root" ! -user root -print -quit 2>/dev/null)" ]; }; then
-  aside="$root.untrusted.$(date +%Y%m%d%H%M%S)"
-  mv "$root" "$aside"
-  chown root:wheel "$aside"; chmod 700 "$aside"
-  say "moved an untrusted $root aside to $aside"
+# Check each parent before using a child path. Reject ACLs before writing because they
+# can grant more access than the directory mode indicates.
+check_directory() {
+  local dir="$1" mode="$2" permissions actual_mode listing
+  [ -d "$dir" ] && [ ! -L "$dir" ] || die "expected a real directory at $dir"
+  permissions="$(stat -f '%u:%g %Lp' "$dir")" || die "couldn't inspect $dir"
+  actual_mode="${permissions#* }"
+  [[ "$permissions" == "0:0 "* && "$actual_mode" =~ ^[0-7]{3,4}$ ]] || die "unsafe ownership or mode on $dir ($permissions)"
+  if [ "$mode" = system ]; then
+    (( (8#$actual_mode & 0022) == 0 )) || die "unsafe mode on $dir ($actual_mode)"
+  else
+    [ "$actual_mode" = "$mode" ] || die "unsafe mode on $dir ($actual_mode)"
+  fi
+  listing="$(ls -led "$dir")" || die "couldn't inspect ACLs on $dir"
+  if ! awk -v mode="$mode" '
+    /^[[:space:]]+[0-9]+: / && !(mode == "system" && $3 == "deny") { bad = 1 }
+    END { exit bad }
+  ' <<< "$listing"; then die "unexpected ACL on $dir"; fi
+}
+
+ensure_directory() {
+  local dir="$1" mode="$2"
+  if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+    mkdir -m "$mode" "$dir"
+    chown root:wheel "$dir"
+  fi
+  check_directory "$dir" "$mode"
+}
+
+check_directory / system
+check_directory /Library system
+check_directory /Library/LaunchDaemons system
+if [ -e /Library/PrivilegedHelperTools ] || [ -L /Library/PrivilegedHelperTools ]; then
+  check_directory /Library/PrivilegedHelperTools system
 fi
-for dir in "$root" "$root/engine" "$root/engine/versions" "$root/config"; do
-  mkdir -p "$dir"; chown root:wheel "$dir"; chmod 755 "$dir"
-done
-for dir in "$root/state" "$root/updates"; do
-  mkdir -p "$dir"; chown root:wheel "$dir"; chmod 700 "$dir"
-done
+for dir in "$root" "$root/engine" "$root/engine/versions" "$root/config"; do ensure_directory "$dir" 755; done
+for dir in "$root/state" "$root/updates"; do ensure_directory "$dir" 700; done
 stage="$(mktemp -d "$root/updates/install.XXXXXX")"
 
 # --- 2. Check the new app and engine in staging (changes nothing) ----------------------

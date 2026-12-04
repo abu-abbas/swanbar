@@ -47,6 +47,7 @@ charon {
       ike = 2
       cfg = 2
       enc = 1
+      knl = 2
     }
   }
 }
@@ -66,6 +67,7 @@ charon {
       ike = 2
       cfg = 2
       enc = 2
+      knl = 2
       net = 2
     }
   }
@@ -283,6 +285,6 @@ if grep -E "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:" "$work/c
   echo "::error::sanitizer output from charon"; failures=$((failures + 1))
 fi
 echo "::group::client log (tail)"; sudo tail -n 120 "$work/client.log" || true; echo "::endgroup::"
-echo "::group::gateway log (tail)"; sudo tail -n 60 "$work/gateway.log" || true; echo "::endgroup::"
+echo "::group::gateway log (tail)"; sudo tail -n 180 "$work/gateway.log" || true; echo "::endgroup::"
 [ "$failures" -eq 0 ] || { echo "$failures check(s) failed"; exit 1; }
 echo "Sanitized charon negotiated IKEv1 Aggressive + PSK + XAuth with no sanitizer reports."
