@@ -1,0 +1,10 @@
+# Groups the automatic release notes that the Release workflow publishes.
+# Pull requests are sorted by label; anything unlabeled lands under "Changes".
+changelog:
+  categories:
+    - title: New features
+      labels: [feature, enhancement]
+    - title: Bug fixes
+      labels: [bug, fix]
+    - title: Changes
+      labels: ["*"]

@@ -1,0 +1,149 @@
+name: Release
+
+# Run by hand after merging: Actions > Release > Run workflow, on main. The version is
+# bumped automatically from the latest v* tag (patch by default; pick minor or major when
+# needed), and the build number is the number of commits on main, so it always goes up.
+# The first release uses MARKETING_VERSION from the Xcode project (1.0 -> v1.0.0).
+# It builds SwanBar, packages it as a .dmg, tags that commit and publishes a GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Which part of the version to raise"
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # SwanBar targets macOS 27, so the build needs Xcode 27 (macOS 27 SDK). The macos-26
+    # image only has Xcode 26; GitHub's `xcode-27` image runs macOS 27 with Xcode 27.
+    runs-on: xcode-27
+    steps:
+      - name: Check branch
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Run the release from main (this run is on $REF)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          # Full history and tags, to find the last release and count commits.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Select newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Using $xcode"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::SwanBar needs the macOS 27 SDK (Xcode 27), but this runner only has $sdk."
+            exit 1
+          fi
+
+      - name: Work out version and build number
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          last="$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          if [ -n "$last" ]; then
+            IFS=. read -r major minor patch <<< "${last#v}"
+            case "$BUMP" in
+              major) major=$((major + 1)); minor=0; patch=0 ;;
+              minor) minor=$((minor + 1)); patch=0 ;;
+              *)     patch=$((patch + 1)) ;;
+            esac
+            version="$major.$minor.$patch"
+            echo "Last release $last, $BUMP bump -> v$version"
+          else
+            base="$(grep -m 1 -Eo 'MARKETING_VERSION = [0-9.]+' SwanBar.xcodeproj/project.pbxproj | grep -Eo '[0-9.]+$')"
+            IFS=. read -r major minor patch <<< "${base:-1.0.0}"
+            version="${major:-1}.${minor:-0}.${patch:-0}"
+            echo "No earlier release, starting at v$version"
+          fi
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::v$version already exists."
+            exit 1
+          fi
+          build="$(git rev-list --count HEAD)"
+          echo "Build number $build"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build
+        env:
+          MARKETING_VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build }}
+        run: |
+          xcodebuild -project SwanBar.xcodeproj -scheme SwanBar -configuration Release \
+            -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+            build
+
+      - name: Package .dmg
+        id: dmg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          app="build/DerivedData/Build/Products/Release/SwanBar.app"
+          codesign --verify --deep --strict "$app"
+          staging="build/dmg"
+          mkdir -p "$staging"
+          ditto "$app" "$staging/SwanBar.app"
+          ln -s /Applications "$staging/Applications"
+          dmg="build/SwanBar-$VERSION.dmg"
+          hdiutil create -volname "SwanBar" -srcfolder "$staging" -fs HFS+ -format UDZO -ov "$dmg"
+          shasum -a 256 "$dmg" | tee "$dmg.sha256"
+          echo "path=$dmg" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwanBar-${{ steps.version.outputs.version }}
+          path: |
+            ${{ steps.dmg.outputs.path }}
+            ${{ steps.dmg.outputs.path }}.sha256
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+          BUILD: ${{ steps.version.outputs.build }}
+          DMG: ${{ steps.dmg.outputs.path }}
+        run: |
+          # Release notes are written automatically from the pull requests merged since the
+          # last release (grouped by .github/release.yml), with the build and checksum on top.
+          {
+            echo "Build $BUILD"
+            echo
+            echo "SHA-256: \`$(cut -d ' ' -f 1 "$DMG.sha256")\`"
+          } > notes-header.md
+          gh release create "$TAG" "$DMG" "$DMG.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "SwanBar $TAG" \
+            --notes-file notes-header.md \
+            --generate-notes
