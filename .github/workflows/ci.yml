@@ -1,0 +1,49 @@
+name: CI
+
+# Runs on every pull request to main (and on main after a merge). Make "Build and test"
+# a required status check on main so a pull request can only be merged once it passes.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test
+    # SwanBar targets macOS 27, so the build needs Xcode 27 (macOS 27 SDK). The macos-26
+    # image only has Xcode 26; GitHub's `xcode-27` image runs macOS 27 with Xcode 27.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Using $xcode"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::SwanBar needs the macOS 27 SDK (Xcode 27), but this runner only has $sdk."
+            exit 1
+          fi
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build app
+        run: |
+          xcodebuild -project SwanBar.xcodeproj -scheme SwanBar -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build

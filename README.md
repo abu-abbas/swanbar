@@ -59,18 +59,23 @@ ditto /tmp/SwanBarRelease/Build/Products/Release/SwanBar.app /Applications/SwanB
 
 The build is ad-hoc signed, so it is meant for the Mac it was built on.
 
-### Releases
+### CI and releases
 
-Pushing a version tag builds SwanBar on GitHub Actions, packages it as a `.dmg` and
-publishes it as a GitHub release (see `.github/workflows/release.yml`):
+Every pull request to `main` runs the **CI** workflow (`.github/workflows/ci.yml`), which
+runs `swift test` and builds the app. Make its **Build and test** check required on `main`
+(Settings → Rules → Rulesets, or branch protection) so a pull request can only be merged
+once it passes.
 
-```sh
-git tag v1.0.0
-git push origin v1.0.0
-```
+Releases are manual. After merging, open Actions → **Release** → **Run workflow** on
+`main` and pick which part of the version to raise (patch by default). The workflow takes
+the latest `v*` tag, raises the version (the first release uses `MARKETING_VERSION` from
+the Xcode project, so `v1.0.0`), sets the build number to the number of commits on `main`,
+builds SwanBar, packages it as a `.dmg`, tags that commit and publishes a GitHub release
+(`.github/workflows/release.yml`). The release notes are written automatically from the
+pull requests merged since the last release, grouped by label (`.github/release.yml`).
+Nothing is committed back to `main`.
 
-Running the **Release** workflow by hand builds the `.dmg` as a workflow artifact without
-publishing a release. The release build is ad-hoc signed and not notarized, so macOS blocks
+The release build is ad-hoc signed and not notarized, so macOS blocks
 it on first launch. Allow it under System Settings → Privacy & Security → **Open Anyway**,
 or remove the quarantine flag:
 
