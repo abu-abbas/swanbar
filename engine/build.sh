@@ -47,7 +47,19 @@ fetch "$OPENSSL_URL" "$OPENSSL_SHA256" "openssl-$OPENSSL_VERSION.tar.gz"
 # Keep the build away from anything Homebrew or the runner put in the usual search paths.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 unset PKG_CONFIG_PATH CPATH LIBRARY_PATH DYLD_LIBRARY_PATH CPPFLAGS LDFLAGS CFLAGS
-export PKG_CONFIG=/usr/bin/false
+# strongSwan's configure insists on a pkg-config. This stand-in knows no packages, so
+# nothing is ever found through Homebrew's .pc files; OpenSSL comes from CPPFLAGS/LDFLAGS.
+mkdir -p "$work/bin"
+cat > "$work/bin/pkg-config" <<'STUB'
+#!/bin/sh
+case "$1" in
+  --version) echo 0.29.2 ;;
+  --atleast-pkgconfig-version) exit 0 ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod 755 "$work/bin/pkg-config"
+export PKG_CONFIG="$work/bin/pkg-config" PKG_CONFIG_LIBDIR=/var/empty
 jobs="$(sysctl -n hw.ncpu)"
 
 # Compiler hardening that Apple clang supports on arm64. Each flag is tried first, so one a
