@@ -119,14 +119,33 @@ tar -xjf "$out/strongswan-$STRONGSWAN_VERSION.tar.bz2" -C "$work"
 stage="$work/stage"
 (
   cd "$work/strongswan-$STRONGSWAN_VERSION"
-  # Source fix: kernel-pfroute copies IFNAMSIZ bytes from each interface name getifaddrs
-  # returns, reading past the end of shorter names (the ASan build caught it at startup).
-  # Copy the string instead; the struct is zeroed, so the name stays NUL-terminated.
+  # Source fixes for bugs the ASan/UBSan build found in strongSwan itself. Each one must
+  # match exactly once, so a new upstream version that changed the line fails the build
+  # here instead of shipping without the fix. These run for the production build too.
+  source_fix() { # file old new
+    [ "$(grep -cF -- "$2" "$1")" = 1 ] \
+      || { echo "::error::source fix no longer applies to $STRONGSWAN_VERSION: $1: $2" >&2; exit 1; }
+    OLD="$2" NEW="$3" perl -0pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/' "$1"
+    grep -qF -- "$3" "$1"
+  }
+  # kernel-pfroute copies IFNAMSIZ bytes from each interface name getifaddrs returns,
+  # reading past the end of shorter names. Copy the string instead; the struct is zeroed,
+  # so the name stays NUL-terminated.
   pfroute=src/libcharon/plugins/kernel_pfroute/kernel_pfroute_net.c
-  [ "$(grep -c 'memcpy(iface->ifname, ifa->ifa_name, IFNAMSIZ);' "$pfroute")" = 1 ] \
-    || { echo "::error::the kernel-pfroute ifname fix no longer applies to $STRONGSWAN_VERSION" >&2; exit 1; }
-  sed -i '' 's/memcpy(iface->ifname, ifa->ifa_name, IFNAMSIZ);/strncpy(iface->ifname, ifa->ifa_name, IFNAMSIZ - 1);/' "$pfroute"
-  grep -q 'strncpy(iface->ifname, ifa->ifa_name, IFNAMSIZ - 1);' "$pfroute"
+  source_fix "$pfroute" 'memcpy(iface->ifname, ifa->ifa_name, IFNAMSIZ);' \
+    'strncpy(iface->ifname, ifa->ifa_name, IFNAMSIZ - 1);'
+  # kernel-pfkey's query_sa reads the SA's byte, packet and use-time counters from the
+  # CURRENT lifetime extension without checking it's there. macOS leaves it out of the
+  # SADB_GET reply (for an SA that hasn't carried traffic yet), and charon dereferences NULL
+  # and crashes on `swanctl --list-sas`. query_policy already checks; do the same here and
+  # report zero, which is what an SA without that extension has carried.
+  pfkey=src/libcharon/plugins/kernel_pfkey/kernel_pfkey_ipsec.c
+  source_fix "$pfkey" '*bytes = response.lft_current->sadb_lifetime_bytes;' \
+    '*bytes = response.lft_current ? response.lft_current->sadb_lifetime_bytes : 0;'
+  source_fix "$pfkey" '*packets = response.lft_current->sadb_lifetime_allocations;' \
+    '*packets = response.lft_current ? response.lft_current->sadb_lifetime_allocations : 0;'
+  source_fix "$pfkey" '*time = response.lft_current->sadb_lifetime_usetime;' \
+    '*time = response.lft_current ? response.lft_current->sadb_lifetime_usetime : 0;'
   # Only what SwanBar's connections use: IKEv1 Aggressive Mode with a PSK, XAuth, mode
   # config, unity split-include and DNS on macOS. --disable-defaults turns everything else
   # off, so certificate parsing (x509, pem, pkcs*), EAP and IKEv2 aren't there to attack.
