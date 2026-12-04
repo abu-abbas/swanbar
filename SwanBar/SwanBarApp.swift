@@ -2,16 +2,24 @@
 //  SwanBarApp.swift
 //  SwanBar
 //
-//  Created by Wibowo Sulistiyo on 04/12/26.
-//
 
 import SwiftUI
 
 @main
 struct SwanBarApp: App {
+    @State private var viewModel = VPNViewModel()
+
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        MenuBarExtra("SwanBar", systemImage: viewModel.isConnected ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle") {
+            MenuBarView()
+                .environment(viewModel)
         }
+        .menuBarExtraStyle(.window)
+
+        Window("SwanBar Settings", id: "settings") {
+            SettingsView()
+                .environment(viewModel)
+        }
+        .windowResizability(.contentSize)
     }
 }
