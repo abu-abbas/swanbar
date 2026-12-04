@@ -1,11 +1,10 @@
 name: CI
 
-# Runs on every pull request to main (and on main after a merge). Make "Build and test"
-# a required status check on main so a pull request can only be merged once it passes.
+# Runs on every pull request to main. Make "Build and test" a required status check on
+# main so a pull request can only be merged once it passes; main then only ever holds
+# commits that already passed, so CI doesn't run again after the merge.
 on:
   pull_request:
-    branches: [main]
-  push:
     branches: [main]
   workflow_dispatch:
 
