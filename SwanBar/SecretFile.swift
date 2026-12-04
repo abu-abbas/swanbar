@@ -5,10 +5,10 @@
 
 import Foundation
 
-nonisolated enum SecretFileError: Error, CustomStringConvertible {
+public nonisolated enum SecretFileError: Error, CustomStringConvertible {
     case couldNotWrite(path: String, errorCode: Int32)
 
-    var description: String {
+    public var description: String {
         switch self {
         case .couldNotWrite(let path, let errorCode):
             return "Couldn't write \(path): \(String(cString: strerror(errorCode)))"
@@ -17,13 +17,13 @@ nonisolated enum SecretFileError: Error, CustomStringConvertible {
 }
 
 /// Files that hold secrets (the swanctl config with the PSK and XAuth password).
-nonisolated enum SecretFile {
+public nonisolated enum SecretFile {
     /// Writes `contents` to a freshly created file that only the current user can read
     /// (mode 0600). Any previous file is removed first, because the mode given to
     /// `open(O_CREAT)` only applies to new files, and `O_EXCL` refuses to follow a symlink
     /// someone may have put in its place. The file is never readable by others, not even
     /// for a moment.
-    static func store(_ contents: String, atPath path: String) throws {
+    public static func store(_ contents: String, atPath path: String) throws {
         if unlink(path) != 0 && errno != ENOENT {
             throw SecretFileError.couldNotWrite(path: path, errorCode: errno)
         }
@@ -59,7 +59,7 @@ nonisolated enum SecretFile {
     }
 
     /// Removes the file if it exists.
-    static func remove(atPath path: String) {
+    public static func remove(atPath path: String) {
         unlink(path)
     }
 }

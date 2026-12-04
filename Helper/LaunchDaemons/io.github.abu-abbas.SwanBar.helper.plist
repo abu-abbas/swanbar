@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.abu-abbas.SwanBar.helper</string>
+	<key>Program</key>
+	<string>/Library/PrivilegedHelperTools/io.github.abu-abbas.SwanBar.helper</string>
+	<key>MachServices</key>
+	<dict>
+		<key>io.github.abu-abbas.SwanBar.helper</key>
+		<true/>
+	</dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>

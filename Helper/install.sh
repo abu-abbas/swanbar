@@ -1,0 +1,393 @@
+#!/bin/bash
+# Installs or upgrades SwanBar's privileged parts, and migrates from the Homebrew strongSwan
+# older SwanBar versions drove. Run as root, from the admin prompt SwanBar shows, or by hand:
+#
+#   sudo /bin/bash install.sh [--allow-disconnect] /path/to/SwanBar.app
+#
+# It installs:
+#   /Applications/SwanBar.app                      the app, root-owned
+#   /Library/SwanBar/engine/versions/<id>          strongSwan, root-owned
+#   /Library/SwanBar/engine/current -> versions/<id>
+#   /Library/SwanBar/config/trusted-client         cdhash of the app build the helper trusts
+#   /Library/SwanBar/state                         root-only: VICI socket, connection config
+#   /Library/SwanBar/updates                       root-only staging area
+#   /Library/PrivilegedHelperTools/io.github.abu-abbas.SwanBar.helper
+#   /Library/LaunchDaemons/io.github.abu-abbas.SwanBar.{helper,charon}.plist
+#
+# How it treats what's already there:
+#   - Everything is copied into a root-only staging directory and checked there first, so
+#     nothing is read twice from the user-writable app bundle it came from.
+#   - A running VPN engine (SwanBar's own charon, or a Homebrew charon an older SwanBar
+#     started) is only stopped with --allow-disconnect, because stopping it drops any VPN
+#     tunnel that's up. SwanBar asks before passing it.
+#   - Homebrew's strongSwan is never run, changed or uninstalled. Its charon is stopped by
+#     SIGTERM only. If it runs as a `brew services` job, which would restart it, nothing is
+#     changed and the installer says how to stop it.
+#   - Only SwanBar's own files are touched: its resolver files (first line
+#     "# managed by SwanBar"), and /etc/resolver's mode only if it is exactly what older
+#     SwanBar versions set (group admin, 775). Profiles and Keychain items aren't touched.
+#   - Once anything is changed, a failure (including the final health check) puts the
+#     previous install back. Running it again with the same app is safe.
+#
+# Exit codes: 0 installed; 1 failed, nothing changed or rolled back; 3 a VPN engine is
+# running and --allow-disconnect wasn't given; 4 Homebrew's strongSwan runs as a system
+# service and has to be stopped first.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+
+label=io.github.abu-abbas.SwanBar
+helper_label="$label.helper"
+charon_label="$label.charon"
+root=/Library/SwanBar
+marker='# managed by SwanBar'
+helper_dest="/Library/PrivilegedHelperTools/$helper_label"
+apps_dest=/Applications/SwanBar.app
+lock=/var/run/io.github.abu-abbas.SwanBar.install.lock
+
+say() { echo "SwanBar install: $*"; }
+die() { echo "SwanBar install: $*" >&2; exit 1; }
+
+allow_disconnect=0
+src=""
+for arg in "$@"; do
+  case "$arg" in
+    --allow-disconnect) allow_disconnect=1 ;;
+    -*) die "unknown option $arg" ;;
+    *) [ -z "$src" ] || die "usage: install.sh [--allow-disconnect] /path/to/SwanBar.app"; src="${arg%/}" ;;
+  esac
+done
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+[ -n "$src" ] || die "usage: install.sh [--allow-disconnect] /path/to/SwanBar.app"
+[ -d "$src/Contents" ] && [ ! -L "$src" ] || die "$src isn't an app bundle"
+
+# One install at a time. shlock clears a lock left by a process that no longer exists.
+shlock -f "$lock" -p $$ || die "another SwanBar install is running"
+
+committing=0
+installed_app=0
+stage=""
+on_exit() {
+  local status=$?
+  trap - EXIT
+  if [ "$committing" -eq 1 ] && [ "$status" -ne 0 ]; then
+    rollback || echo "SwanBar install: the rollback didn't finish; run the installer again" >&2
+  fi
+  [ -n "$stage" ] && rm -rf "$stage"
+  rm -f "$lock"
+  exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 1' INT TERM HUP
+
+# --- Helpers ---------------------------------------------------------------------------
+
+# Path of a process's executable, from the kernel rather than its (settable) name.
+exe_of() { lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1; }
+
+job_pid() { launchctl print "system/$1" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | head -n 1; }
+
+# charon/starter processes that aren't SwanBar's own engine: in practice the Homebrew
+# charon an older SwanBar started with `ipsec start`.
+legacy_pids() {
+  local pid exe
+  for pid in $(pgrep -x charon; pgrep -x starter); do
+    exe="$(exe_of "$pid")"
+    case "$exe" in
+      "$root"/*) ;;
+      *) echo "$pid" ;;
+    esac
+  done
+}
+
+any_alive() { local pid; for pid in "$@"; do kill -0 "$pid" 2>/dev/null && return 0; done; return 1; }
+
+# "p<pid> c<command>" for each process holding UDP 500 or 4500.
+udp_ike_holders() { lsof -nP -iUDP:500 -iUDP:4500 -Fpc 2>/dev/null | paste -sd ' ' - | sed 's/ p/\np/g'; }
+
+# Fails if anything in the privileged install isn't root:wheel, is writable by group or
+# others, is setuid/setgid, or carries an ACL, or if state/updates aren't root-only.
+check_permissions() {
+  local found
+  found="$(find "$root" "$helper_dest" "/Library/LaunchDaemons/$helper_label.plist" "/Library/LaunchDaemons/$charon_label.plist" \
+    \( ! -user root -o ! -group wheel -o -perm -g+w -o -perm -o+w -o -perm -u+s -o -perm -g+s \) -print 2>/dev/null | head -n 5)"
+  [ -z "$found" ] || { echo "$found" >&2; return 1; }
+  if ls -leRA "$root" "$helper_dest" 2>/dev/null | grep -qE '^ [0-9]+: '; then
+    echo "an ACL was found in the install" >&2; return 1
+  fi
+  [ "$(stat -f '%Lp' "$root/state")" = 700 ] && [ "$(stat -f '%Lp' "$root/updates")" = 700 ]
+}
+
+# --- 1. Skeleton -----------------------------------------------------------------------
+
+# A /Library/SwanBar that isn't wholly root's could only have been made by someone else to
+# plant files. Set it aside untouched rather than use anything in it.
+if [ -L "$root" ] || { [ -e "$root" ] && [ -n "$(find "$root" ! -user root -print -quit 2>/dev/null)" ]; }; then
+  aside="$root.untrusted.$(date +%Y%m%d%H%M%S)"
+  mv "$root" "$aside"
+  chown root:wheel "$aside"; chmod 700 "$aside"
+  say "moved an untrusted $root aside to $aside"
+fi
+for dir in "$root" "$root/engine" "$root/engine/versions" "$root/config"; do
+  mkdir -p "$dir"; chown root:wheel "$dir"; chmod 755 "$dir"
+done
+for dir in "$root/state" "$root/updates"; do
+  mkdir -p "$dir"; chown root:wheel "$dir"; chmod 700 "$dir"
+done
+stage="$(mktemp -d "$root/updates/install.XXXXXX")"
+
+# --- 2. Check the new app and engine in staging (changes nothing) ----------------------
+
+ditto "$src" "$stage/SwanBar.app"
+app="$stage/SwanBar.app"
+chown -R root:wheel "$app"
+chmod -R go-w "$app"
+chmod -RN "$app" 2>/dev/null || true
+
+plist_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist"; }
+[ "$(plist_value CFBundleIdentifier)" = "$label" ] || die "wrong bundle identifier"
+
+codesign --verify --strict "$app" || die "the app's code signature is broken"
+sig="$(codesign -dvvv "$app" 2>&1)"
+cdhash="$(printf '%s\n' "$sig" | sed -n 's/^CDHash=//p' | head -n 1)"
+[[ "$cdhash" =~ ^[0-9a-f]{40}$ ]] || die "couldn't read the app's cdhash"
+# The hardened runtime keeps code from being injected into the trusted app.
+printf '%s\n' "$sig" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' \
+  || die "the app isn't built with the hardened runtime"
+
+res="$app/Contents/Resources/Install"
+helper_bin="$app/Contents/Library/LaunchServices/$helper_label"
+[ -f "$helper_bin" ] || die "the helper is missing from the app"
+codesign --verify --strict "$helper_bin" || die "the helper's code signature is broken"
+for file in engine.tar.gz engine.tar.gz.sha256 engine-id required-plugins check-engine.sh \
+            "$helper_label.plist" "$charon_label.plist"; do
+  [ -f "$res/$file" ] && [ ! -L "$res/$file" ] || die "$file is missing from the app"
+done
+
+(cd "$res" && shasum -a 256 -c engine.tar.gz.sha256 >/dev/null) || die "engine archive checksum mismatch"
+engine_id="$(cat "$res/engine-id")"
+[[ "$engine_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad engine id"
+while IFS= read -r entry; do
+  case "$entry" in
+    "$engine_id"|"$engine_id"/*) ;;
+    *) die "engine archive has an entry outside $engine_id: $entry" ;;
+  esac
+  case "/$entry/" in
+    */../*) die "engine archive has a .. path: $entry" ;;
+  esac
+done < <(tar -tzf "$res/engine.tar.gz")
+
+mkdir "$stage/engine"
+tar -xzf "$res/engine.tar.gz" -C "$stage/engine" --no-same-owner --no-same-permissions
+engine="$stage/engine/$engine_id"
+[ -d "$engine" ] || die "engine archive is empty"
+# Symlinks may only point inside the engine (libtool's libfoo.dylib -> libfoo.0.dylib).
+while IFS= read -r -d '' link; do
+  target="$(readlink "$link")"
+  case "$target" in
+    /*|..|../*|*/..|*/../*) die "engine symlink points outside the engine: $link -> $target" ;;
+  esac
+done < <(find "$engine" -type l -print0)
+find "$engine" ! -type f ! -type d ! -type l -print -quit | grep -q . && die "engine has special files"
+chown -R root:wheel "$engine"
+chmod -R go-w,u-s,g-s "$engine"
+chmod -RN "$engine" 2>/dev/null || true
+/bin/bash "$res/check-engine.sh" "$engine" "$root/engine/versions/$engine_id" >/dev/null \
+  || die "the engine depends on files outside its own directory"
+required_plugins="$(tr -s '[:space:]' ' ' < "$res/required-plugins")"
+
+# --- 3. Look for conflicts (changes nothing) -------------------------------------------
+
+if launchctl print system/homebrew.mxcl.strongswan >/dev/null 2>&1 \
+   || [ -e /Library/LaunchDaemons/homebrew.mxcl.strongswan.plist ]; then
+  echo "SwanBar install: Homebrew's strongSwan runs as a system service, which would restart its" >&2
+  echo "charon and take the VPN ports from SwanBar. Stop it with" >&2
+  echo "  sudo brew services stop strongswan" >&2
+  echo "and run SwanBar's setup again. Nothing was changed." >&2
+  exit 4
+fi
+
+swanbar_pid="$(job_pid "$charon_label")"
+old_pids="$(legacy_pids | tr '\n' ' ')"
+old_pids="${old_pids% }"
+if { [ -n "$swanbar_pid" ] || [ -n "$old_pids" ]; } && [ "$allow_disconnect" -ne 1 ]; then
+  echo "SwanBar install: a VPN engine is running${old_pids:+ (Homebrew strongSwan, pid $old_pids)}." >&2
+  echo "Setting up stops it, which disconnects any VPN that is up. Nothing was changed." >&2
+  exit 3
+fi
+
+# --- 4. Back up what's there, then change things ----------------------------------------
+
+backup="$stage/backup"
+mkdir "$backup"
+prev_current="$(readlink "$root/engine/current" 2>/dev/null || true)"
+had_helper_job=0
+launchctl print "system/$helper_label" >/dev/null 2>&1 && had_helper_job=1
+resolver_mode=""
+if [ -d /etc/resolver ] && [ ! -L /etc/resolver ]; then
+  resolver_mode="$(stat -f '%Su:%Sg %Lp' /etc/resolver)"
+fi
+if [ -e "$helper_dest" ]; then cp -p "$helper_dest" "$backup/helper"; fi
+for plist in "$helper_label" "$charon_label"; do
+  if [ -e "/Library/LaunchDaemons/$plist.plist" ]; then
+    cp -p "/Library/LaunchDaemons/$plist.plist" "$backup/$plist.plist"
+  fi
+done
+if [ -e "$root/config/trusted-client" ]; then cp -p "$root/config/trusted-client" "$backup/trusted-client"; fi
+
+restore() { if [ -e "$1" ]; then mv -f "$1" "$2"; else rm -f "$2"; fi; }
+rollback() {
+  say "rolling back to the previous install"
+  launchctl bootout "system/$charon_label" 2>/dev/null || true
+  launchctl bootout "system/$helper_label" 2>/dev/null || true
+  rm -rf "$root/engine/versions/$engine_id"
+  if [ -d "$backup/engine" ]; then mv "$backup/engine" "$root/engine/versions/$engine_id"; fi
+  if [ -n "$prev_current" ]; then
+    ln -sfh "$prev_current" "$root/engine/current"
+  else
+    rm -f "$root/engine/current"
+  fi
+  restore "$backup/helper" "$helper_dest"
+  restore "$backup/$helper_label.plist" "/Library/LaunchDaemons/$helper_label.plist"
+  restore "$backup/$charon_label.plist" "/Library/LaunchDaemons/$charon_label.plist"
+  restore "$backup/trusted-client" "$root/config/trusted-client"
+  if [ -e "$backup/previous.app" ] || [ -L "$backup/previous.app" ]; then
+    rm -rf "$apps_dest"
+    mv "$backup/previous.app" "$apps_dest"
+  elif [ "$installed_app" -eq 1 ]; then
+    rm -rf "$apps_dest"
+  fi
+  if [ -n "$resolver_mode" ] && [ -d /etc/resolver ]; then
+    chown "${resolver_mode% *}" /etc/resolver
+    chmod "${resolver_mode#* }" /etc/resolver
+  fi
+  if [ "$had_helper_job" -eq 1 ] && [ -e "/Library/LaunchDaemons/$helper_label.plist" ]; then
+    launchctl bootstrap system "/Library/LaunchDaemons/$charon_label.plist" 2>/dev/null || true
+    launchctl bootstrap system "/Library/LaunchDaemons/$helper_label.plist" 2>/dev/null || true
+  fi
+  # A Homebrew charon stopped above isn't restarted: that would mean running Homebrew's
+  # code as root. An older SwanBar starts it again on its next connect.
+  say "the previous install is back in place"
+}
+committing=1
+
+# 4a. Stop the running engines. SwanBar's: launchd stops charon, which removes its SAs,
+#     routes and credentials. Homebrew's: SIGTERM, so charon removes its own SAs,
+#     policies, routes and virtual IPs. Never SIGKILL, which would leave them behind.
+launchctl bootout "system/$charon_label" 2>/dev/null || true
+launchctl bootout "system/$helper_label" 2>/dev/null || true
+if [ -n "$old_pids" ]; then
+  say "stopping the Homebrew strongSwan an older SwanBar started (pid $old_pids)"
+  # starter restarts charon when charon exits on its own, so stop starter first.
+  for pid in $(pgrep -x starter || true); do
+    case " $old_pids " in *" $pid "*) kill -TERM "$pid" 2>/dev/null || true ;; esac
+  done
+  for _ in $(seq 1 20); do any_alive $old_pids || break; sleep 0.5; done
+  for pid in $old_pids; do kill -TERM "$pid" 2>/dev/null || true; done
+  for _ in $(seq 1 30); do any_alive $old_pids || break; sleep 0.5; done
+  if any_alive $old_pids; then die "Homebrew's charon didn't stop"; fi
+fi
+if [ -n "$swanbar_pid" ]; then
+  for _ in $(seq 1 30); do kill -0 "$swanbar_pid" 2>/dev/null || break; sleep 0.5; done
+  if kill -0 "$swanbar_pid" 2>/dev/null; then die "SwanBar's charon didn't stop"; fi
+fi
+
+# 4b. What the old engine left in shared places. Only stale files of a stopped daemon and
+#     SwanBar's own files are removed.
+if [ -z "$(pgrep -x charon || true)" ]; then
+  if [ -S /var/run/charon.vici ]; then rm -f /var/run/charon.vici; fi
+  for pidfile in /var/run/charon.pid /var/run/starter.charon.pid; do
+    if [ -f "$pidfile" ] && [ ! -L "$pidfile" ]; then
+      pid="$(head -c 16 "$pidfile" | tr -cd '0-9')"
+      if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$pidfile"; fi
+    fi
+  done
+fi
+if [ -d /etc/resolver ] && [ ! -L /etc/resolver ]; then
+  for file in /etc/resolver/*; do
+    if [ -f "$file" ] && [ ! -L "$file" ] && [ "$(head -n 1 "$file")" = "$marker" ]; then rm -f "$file"; fi
+  done
+  # Older SwanBar versions opened the directory to the admin group so they could write
+  # resolver files without root. The helper writes them now, so take that back, but only
+  # if it is exactly what SwanBar set; anything else belongs to someone else.
+  if [ "$resolver_mode" = "root:admin 775" ]; then
+    chown root:wheel /etc/resolver
+    chmod 755 /etc/resolver
+    say "reset /etc/resolver to root:wheel 755"
+  fi
+fi
+leftover_sas="$(setkey -D 2>/dev/null | grep -cE '^[0-9a-f:.]+ [0-9a-f:.]+$' || true)"
+if [ "${leftover_sas:-0}" -gt 0 ]; then
+  say "note: $leftover_sas IPsec SAs from another program are still in the kernel; they were left alone"
+fi
+
+# 4c. Put the new install in place.
+if [ -d "$root/engine/versions/$engine_id" ]; then mv "$root/engine/versions/$engine_id" "$backup/engine"; fi
+mv "$engine" "$root/engine/versions/$engine_id"
+ln -s "versions/$engine_id" "$root/engine/current.new"
+mv -fh "$root/engine/current.new" "$root/engine/current"
+
+mkdir -p /Library/PrivilegedHelperTools
+install -o root -g wheel -m 755 "$helper_bin" "$helper_dest.new"
+mv -f "$helper_dest.new" "$helper_dest"
+for plist in "$helper_label" "$charon_label"; do
+  install -o root -g wheel -m 644 "$res/$plist.plist" "/Library/LaunchDaemons/$plist.plist.new"
+  mv -f "/Library/LaunchDaemons/$plist.plist.new" "/Library/LaunchDaemons/$plist.plist"
+done
+
+# Replaces whatever is at /Applications/SwanBar.app (often the same app, user-owned,
+# dragged there from the .dmg, or an older SwanBar) with the checked, root-owned copy.
+if [ -e "$apps_dest" ] || [ -L "$apps_dest" ]; then
+  mv "$apps_dest" "$backup/previous.app"
+fi
+mv "$app" "$apps_dest"
+installed_app=1
+
+printf '%s\n' "$cdhash" > "$root/config/trusted-client.new"
+chown root:wheel "$root/config/trusted-client.new"
+chmod 644 "$root/config/trusted-client.new"
+mv -f "$root/config/trusted-client.new" "$root/config/trusted-client"
+chmod -RN "$root" 2>/dev/null || true
+
+launchctl bootstrap system "/Library/LaunchDaemons/$charon_label.plist"
+launchctl bootstrap system "/Library/LaunchDaemons/$helper_label.plist"
+
+# --- 5. Health check: anything failing here rolls back ---------------------------------
+
+check_permissions || die "the installed files have the wrong owner or permissions"
+launchctl print "system/$helper_label" >/dev/null || die "the helper didn't load"
+launchctl kickstart "system/$charon_label" || die "charon didn't start"
+swanctl="$root/engine/current/sbin/swanctl"
+uri="unix://$root/state/charon.vici"
+stats=""
+for _ in $(seq 1 40); do
+  if stats="$("$swanctl" --stats --uri "$uri" 2>/dev/null)"; then break; fi
+  stats=""; sleep 0.25
+done
+[ -n "$stats" ] || die "charon didn't answer on its VICI socket"
+loaded="$(printf '%s\n' "$stats" | sed -n 's/^loaded plugins: //p')"
+for plugin in $required_plugins; do
+  case " $loaded " in *" $plugin "*) ;; *) die "charon didn't load the $plugin plugin" ;; esac
+done
+charon_pid="$(job_pid "$charon_label")"
+[ -n "$charon_pid" ] || die "charon isn't running"
+case "$(exe_of "$charon_pid")" in
+  "$root/engine/versions/$engine_id"/*) ;;
+  *) die "the running charon isn't the installed engine" ;;
+esac
+outside="$(lsof -p "$charon_pid" -Fn 2>/dev/null | sed -n 's/^n//p' | grep -E '^/(opt/homebrew|usr/local|opt/local)/' || true)"
+[ -z "$outside" ] || die "charon opened files outside the engine: $outside"
+holders="$(udp_ike_holders | grep -v "^p$charon_pid " || true)"
+if [ -n "$holders" ]; then say "warning: another program also uses the VPN ports (UDP 500/4500): $holders"; fi
+[ -S "$root/state/charon.vici" ] && [ "$(stat -f '%Su' "$root/state/charon.vici")" = root ] \
+  || die "charon's VICI socket isn't root's"
+launchctl kill SIGTERM "system/$charon_label" || true
+for _ in $(seq 1 40); do [ -z "$(job_pid "$charon_label")" ] && break; sleep 0.25; done
+
+# --- 6. Done: keep only the new engine -------------------------------------------------
+
+committing=0
+for old in "$root/engine/versions"/*; do
+  [ "$(basename "$old")" = "$engine_id" ] || rm -rf "$old"
+done
+say "installed engine $engine_id for app cdhash $cdhash"

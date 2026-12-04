@@ -40,10 +40,15 @@ final class VPNViewModel {
     var connectSteps: [ConnectStep] = []
     var connectionDetails: VPNConnectionDetails?
 
-    var kernelVersionInfo: StrongSwanVersionInfo?
-    var isCheckingForKernelUpdate = false
-    var isUpgradingKernel = false
-    var kernelStatusMessage: String?
+    /// Whether SwanBar's helper and bundled strongSwan engine are installed and match this
+    /// build. Nothing connects until it's `.ready`.
+    var engineState: EngineSetup.State = .ready
+    var isSettingUpEngine = false
+    var isCheckingEngine = false
+    var engineMessage: String?
+    var helperStatus: HelperStatus?
+    /// Homebrew strongSwan left by older versions. It's never removed by SwanBar.
+    var legacyFormulae: [String] = []
 
     /// Looking up the public IP sends a request to a third-party service (ipify), so it's
     /// off unless turned on in Settings.
@@ -76,19 +81,20 @@ final class VPNViewModel {
 
     /// charon keeps the tunnel up when the app quits, so on launch pick up an already
     /// established SA instead of showing "Disconnected" and initiating a duplicate.
-    /// When no tunnel is up, cleans up whatever a quit or crash left behind (the config file,
-    /// credentials charon still holds, split DNS files).
+    /// When no tunnel is up, the helper cleans up whatever a quit or crash left behind
+    /// (credentials charon still holds, split DNS files) and stops charon.
     private func adoptExistingTunnel() {
         let profile = activeProfile
         let lookUpPublicIP = lookUpPublicIP
         Task {
+            await refreshEngineState()
+            guard engineState == .ready else { return }
             guard await controller.fetchCounters(profile: profile) != nil else {
-                if let problems = await controller.cleanUpStaleState() {
+                if let problems = await controller.cleanUpStaleState(profile: profile) {
                     lastErrorMessage = "Couldn't clean up after the last session: \(problems)"
                 }
                 return
             }
-            await controller.removeLeftoverConfig()
             state = .connected
             connectSteps = [ConnectStep(text: "Reattached to running tunnel", isWarning: false)]
             startPolling()
@@ -175,38 +181,98 @@ final class VPNViewModel {
         }
     }
 
-    /// Checks the installed strongSwan "kernel" (same idea as ClashX checking its mihomo
-    /// kernel) against what Homebrew has available.
-    func checkForKernelUpdate() {
-        isCheckingForKernelUpdate = true
-        kernelStatusMessage = nil
+    // MARK: - VPN engine
+
+    var engineNeedsSetup: Bool {
+        if case .needsInstall = engineState { return true }
+        return false
+    }
+
+    /// Reads the install state off the main actor: it hashes the installed helper.
+    func refreshEngineState() async {
+        let (state, formulae) = await Task.detached(priority: .utility) {
+            (EngineSetup.state(), LegacyStrongSwan().installedFormulae())
+        }.value
+        engineState = state
+        legacyFormulae = formulae
+    }
+
+    /// Installs or updates the helper and engine under one admin prompt. When that would
+    /// stop a running engine (SwanBar's or Homebrew's, and any tunnel it holds), asks first;
+    /// without a yes nothing is stopped.
+    func setUpEngine() {
+        guard !isSettingUpEngine else { return }
+        isSettingUpEngine = true
+        engineMessage = nil
+        let wasConnected = state != .disconnected
         Task {
-            defer { isCheckingForKernelUpdate = false }
-            do {
-                kernelVersionInfo = try await controller.checkForUpdate()
-            } catch {
-                kernelStatusMessage = "Couldn't check for updates: \(error)"
+            defer { isSettingUpEngine = false }
+            let running = await Task.detached(priority: .userInitiated) { EngineSetup.runningEngines() }.value
+            var allowDisconnect = false
+            if wasConnected || !running.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "Setting up stops the running VPN"
+                alert.informativeText = "Running now: \((running.isEmpty ? ["SwanBar's VPN engine"] : running).joined(separator: ", ")). "
+                    + "Any tunnel it holds goes down until you connect again. Homebrew's strongSwan stays installed."
+                alert.addButton(withTitle: "Stop and Set Up")
+                alert.addButton(withTitle: "Cancel")
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                allowDisconnect = true
+            }
+            if wasConnected {
+                pollingTask?.cancel()
+                pollingTask = nil
+            }
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try EngineSetup.install(allowDisconnect: allowDisconnect) }
+            }.value
+            switch result {
+            case .success:
+                engineMessage = "The VPN engine is set up. SwanBar restarts from Applications."
+                relaunchFromApplications()
+            case .failure(let error):
+                engineMessage = "\(error)"
+                await refreshEngineState()
+                if wasConnected, await controller.fetchCounters(profile: activeProfile) != nil {
+                    startPolling()
+                } else if wasConnected {
+                    markDisconnected(message: nil)
+                }
             }
         }
     }
 
-    func upgradeKernel() {
-        guard !isConnected else {
-            kernelStatusMessage = "Disconnect first — upgrading restarts the VPN service."
-            return
-        }
-        isUpgradingKernel = true
-        kernelStatusMessage = nil
+    func fetchHelperStatus() async throws -> HelperStatus {
+        try await controller.helperStatus()
+    }
+
+    /// Asks the helper to start charon, check its plugins and files, and stop it again.
+    func checkEngine() {
+        guard !isCheckingEngine else { return }
+        isCheckingEngine = true
+        engineMessage = nil
         Task {
-            defer { isUpgradingKernel = false }
+            defer { isCheckingEngine = false }
+            await refreshEngineState()
+            guard engineState == .ready else { return }
+            helperStatus = try? await controller.helperStatus()
             do {
-                try await controller.upgradeStrongSwan()
-                kernelVersionInfo = try? await controller.checkForUpdate()
-                kernelStatusMessage = "Upgraded to \(kernelVersionInfo?.installedVersion ?? "latest")."
+                engineMessage = try await controller.selfTest()
             } catch {
-                kernelStatusMessage = "Upgrade failed: \(error)"
+                engineMessage = "Engine check failed: \(error)"
             }
         }
+    }
+
+    /// The installer puts a root-owned copy in /Applications; that's the copy the helper
+    /// trusts, so continue from there.
+    private func relaunchFromApplications() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "sleep 1; /usr/bin/open -n /Applications/SwanBar.app"]
+        try? process.run()
+        NSApp.terminate(nil)
     }
 
     func toggleConnection() {
@@ -221,6 +287,10 @@ final class VPNViewModel {
     }
 
     private func connect() {
+        guard engineState == .ready else {
+            lastErrorMessage = "Set up the VPN engine first."
+            return
+        }
         lastErrorMessage = nil
         connectionDetails = nil
         connectSteps = []
@@ -268,38 +338,40 @@ final class VPNViewModel {
         }
     }
 
+    /// The helper takes the tunnel down, removes split DNS and stops charon. If the tunnel
+    /// is still up afterwards, stay connected: showing "Disconnected" would hide that
+    /// traffic still goes through the VPN.
     private func disconnect() {
         state = .disconnecting
         pollingTask?.cancel()
         pollingTask = nil
         let profile = activeProfile
         Task {
-            var problems: [String] = []
             do {
                 try await controller.disconnect(profile: profile)
+                markDisconnected(message: nil)
             } catch {
-                problems.append("\(error)")
+                if await controller.isTunnelEstablished(profile: profile) {
+                    lastErrorMessage = "Couldn't disconnect: \(error)"
+                    state = .connected
+                    startPolling()
+                } else {
+                    markDisconnected(message: "Disconnected, but: \(error)")
+                }
             }
-            // If the tunnel is still up, stay connected: removing split DNS or showing
-            // "Disconnected" would hide that traffic still goes through the VPN.
-            if await controller.isTunnelEstablished(profile: profile) {
-                lastErrorMessage = "Couldn't disconnect: \(problems.joined(separator: "\n"))"
-                state = .connected
-                startPolling()
-                return
-            }
-            let leftoverDNS = await controller.removeSplitDNS()
-            if !leftoverDNS.isEmpty {
-                problems.append("Couldn't remove split DNS for \(leftoverDNS.joined(separator: ", "))")
-            }
-            lastErrorMessage = problems.isEmpty ? nil : "Disconnected, but: \(problems.joined(separator: "\n"))"
-            state = .disconnected
-            uploadBytesPerSecond = 0
-            downloadBytesPerSecond = 0
-            trafficHistory.removeAll()
-            connectSteps = []
-            connectionDetails = nil
         }
+    }
+
+    private func markDisconnected(message: String?) {
+        lastErrorMessage = message
+        state = .disconnected
+        uploadBytesPerSecond = 0
+        downloadBytesPerSecond = 0
+        trafficHistory.removeAll()
+        lastCounters = nil
+        lastCountersTime = nil
+        connectSteps = []
+        connectionDetails = nil
     }
 
     private func startPolling() {
@@ -309,15 +381,11 @@ final class VPNViewModel {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { return }
                 guard let counters = await controller.fetchCounters(profile: profile) else {
-                    // Credentials stay loaded so a DPD restart can bring the tunnel back;
-                    // they're unloaded on the next connect, disconnect or launch.
-                    let leftoverDNS = await controller.removeSplitDNS()
-                    lastErrorMessage = "Tunnel dropped" + (leftoverDNS.isEmpty ? "" : "\nCouldn't remove split DNS for \(leftoverDNS.joined(separator: ", "))")
-                    state = .disconnected
-                    uploadBytesPerSecond = 0
-                    downloadBytesPerSecond = 0
-                    connectSteps = []
-                    connectionDetails = nil
+                    guard !Task.isCancelled else { return }
+                    // The tunnel is gone: the helper removes split DNS and stops charon,
+                    // which drops the credentials it held.
+                    let problems = await controller.cleanUpStaleState(profile: profile)
+                    markDisconnected(message: "Tunnel dropped" + (problems.map { "\n\($0)" } ?? ""))
                     return
                 }
                 recordCounters(counters)

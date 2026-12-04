@@ -12,6 +12,9 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            if viewModel.engineNeedsSetup {
+                engineSetupPrompt
+            }
             TrafficGraphView(samples: viewModel.trafficHistory)
                 .frame(height: 80)
             trafficStats
@@ -51,8 +54,36 @@ struct MenuBarView: View {
             ))
             .toggleStyle(.switch)
             .labelsHidden()
-            .disabled(viewModel.state == .connecting || viewModel.state == .disconnecting)
+            .disabled(viewModel.state == .connecting || viewModel.state == .disconnecting
+                || (viewModel.state == .disconnected && viewModel.engineState != .ready))
         }
+    }
+
+    private var engineSetupPrompt: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if case .needsInstall(let reason) = viewModel.engineState {
+                Text(reason)
+                    .font(.caption)
+            }
+            HStack {
+                Button("Set Up VPN Engine…") {
+                    viewModel.setUpEngine()
+                }
+                .disabled(viewModel.isSettingUpEngine)
+                if viewModel.isSettingUpEngine {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            if let message = viewModel.engineMessage {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
 
     private var trafficStats: some View {

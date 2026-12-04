@@ -90,24 +90,24 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
-      - name: Build
+      - name: Build the VPN engine from pinned sources
+        run: engine/build.sh build/engine
+
+      - name: Build, bundle and sign the app
         env:
           MARKETING_VERSION: ${{ steps.version.outputs.version }}
           BUILD_NUMBER: ${{ steps.version.outputs.build }}
         run: |
-          xcodebuild -project SwanBar.xcodeproj -scheme SwanBar -configuration Release \
-            -derivedDataPath build/DerivedData \
+          tools/build-app.sh build/engine build/app \
             MARKETING_VERSION="$MARKETING_VERSION" \
-            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
-            build
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
 
       - name: Package .dmg
         id: dmg
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          app="build/DerivedData/Build/Products/Release/SwanBar.app"
+          app="build/app/SwanBar.app"
           codesign --verify --deep --strict "$app"
           staging="build/dmg"
           mkdir -p "$staging"
@@ -118,12 +118,24 @@ jobs:
           shasum -a 256 "$dmg" | tee "$dmg.sha256"
           echo "path=$dmg" >> "$GITHUB_OUTPUT"
 
+      - name: Collect engine files and corresponding source
+        id: engine
+        run: |
+          # The SBOM the daily CVE scan checks, the engine checksum, and for the GPL the exact
+          # strongSwan and OpenSSL source archives the engine was built from (the build
+          # scripts are in this repository at the release tag).
+          mkdir -p build/release
+          cp build/engine/sbom.cdx.json build/engine/engine.tar.gz.sha256 build/release/
+          cp build/engine/strongswan-*.tar.bz2 build/engine/openssl-*.tar.gz build/release/
+          echo "id=$(cat build/engine/engine-id)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
           name: SwanBar-${{ steps.version.outputs.version }}
           path: |
             ${{ steps.dmg.outputs.path }}
             ${{ steps.dmg.outputs.path }}.sha256
+            build/release/*
 
       - name: Publish GitHub release
         env:
@@ -131,6 +143,7 @@ jobs:
           TAG: v${{ steps.version.outputs.version }}
           BUILD: ${{ steps.version.outputs.build }}
           DMG: ${{ steps.dmg.outputs.path }}
+          ENGINE_ID: ${{ steps.engine.outputs.id }}
         run: |
           # Release notes are written automatically from the pull requests merged since the
           # last release (grouped by .github/release.yml), with the build and checksum on top.
@@ -138,8 +151,11 @@ jobs:
             echo "Build $BUILD"
             echo
             echo "SHA-256: \`$(cut -d ' ' -f 1 "$DMG.sha256")\`"
+            echo
+            echo "VPN engine: $ENGINE_ID (engine.tar.gz SHA-256 \`$(cut -d ' ' -f 1 build/release/engine.tar.gz.sha256)\`)."
+            echo "strongSwan is GPL-2.0-or-later; its source and OpenSSL's are attached, and engine/build.sh at this tag builds them."
           } > notes-header.md
-          gh release create "$TAG" "$DMG" "$DMG.sha256" \
+          gh release create "$TAG" "$DMG" "$DMG.sha256" build/release/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "SwanBar $TAG" \

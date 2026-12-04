@@ -10,44 +10,44 @@ import Foundation
 /// lifetimes, DPD, NAT traversal) so a profile can be built to match any FortiGate's
 /// exact negotiated settings instead of guessing. PSK and XAuth password are never
 /// stored here — see `VPNKeychainStore`.
-struct VPNProfile: Codable, Identifiable, Equatable {
-    var id: String
-    var displayName: String
+public struct VPNProfile: Codable, Identifiable, Equatable {
+    public var id: String
+    public var displayName: String
     /// Name used for the swanctl connection section and CLI --ike/--child filters.
-    var connectionName: String
-    var gateway: String
+    public var connectionName: String
+    public var gateway: String
     /// XAuth username (local-2 `id`), also used as the Phase 1 local ID when `localID` is blank.
-    var xauthUsername: String
+    public var xauthUsername: String
     /// Optional Phase 1 local ID (local-1 `id`). Blank matches FortiClient's "Optional" default
     /// and omits the field, letting strongSwan derive an identity instead.
-    var localID: String
-    var remoteTrafficSelectors: [String]
+    public var localID: String
+    public var remoteTrafficSelectors: [String]
     /// Phase 1 proposals, e.g. "aes128-sha256-modp2048" — one entry per FortiClient
     /// Encryption/Authentication row, DH group baked in as the modp suffix.
-    var ikeProposals: [String]
+    public var ikeProposals: [String]
     /// Phase 2 (ESP) proposals — DH group suffix only present when PFS is enabled.
-    var espProposals: [String]
-    var ikeLifetimeSeconds: Int
-    var childLifetimeSeconds: Int
-    var deadPeerDetectionEnabled: Bool
-    var forceUDPEncapsulation: Bool
+    public var espProposals: [String]
+    public var ikeLifetimeSeconds: Int
+    public var childLifetimeSeconds: Int
+    public var deadPeerDetectionEnabled: Bool
+    public var forceUDPEncapsulation: Bool
     /// Optional internal-only hostname (e.g. an intranet domain) resolved after connecting,
     /// as a concrete signal of whether internal network access is actually working.
-    var internalTestHostname: String
+    public var internalTestHostname: String
     /// Domains resolved via the VPN's pushed DNS servers (split DNS through `/etc/resolver`),
     /// e.g. "intranet.example.com". Everything else keeps using the local network's DNS.
-    var splitDNSDomains: [String]
+    public var splitDNSDomains: [String]
     /// Lets the proposals use algorithms that are only there for old gateways (see
     /// `legacyAlgorithmKeywords`). Off for new profiles; the renderer refuses legacy
     /// algorithms unless this is on.
-    var allowLegacyAlgorithms: Bool
+    public var allowLegacyAlgorithms: Bool
 
     /// strongSwan proposal keywords for algorithms considered too weak for new setups:
     /// 3DES, MD5, SHA-1 and the 768/1024/1536-bit MODP groups (DH 1, 2 and 5).
     nonisolated static let legacyAlgorithmKeywords: Set<String> = ["3des", "md5", "sha1", "modp768", "modp1024", "modp1536"]
 
     /// Whether any IKE or ESP proposal uses a legacy algorithm.
-    var usesLegacyAlgorithms: Bool {
+    public var usesLegacyAlgorithms: Bool {
         Self.containsLegacyAlgorithm(ikeProposals) || Self.containsLegacyAlgorithm(espProposals)
     }
 
@@ -92,7 +92,7 @@ extension VPNProfile {
 
     /// Fields added after a profile was first saved decode with defaults, so older
     /// `profiles.json` files keep loading instead of silently resetting to `.default`.
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let fallback = VPNProfile.default
         id = try container.decode(String.self, forKey: .id)

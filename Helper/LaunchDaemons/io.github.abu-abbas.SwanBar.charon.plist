@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.abu-abbas.SwanBar.charon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/SwanBar/engine/current/libexec/ipsec/charon</string>
+	</array>
+	<!-- Started by the helper on connect and stopped on disconnect, so nothing listens on
+	     UDP 500/4500 and no credentials stay in memory while SwanBar isn't connected. -->
+	<key>RunAtLoad</key>
+	<false/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>Umask</key>
+	<integer>63</integer>
+</dict>
+</plist>

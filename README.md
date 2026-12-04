@@ -5,8 +5,9 @@ A minimal macOS menu bar client for **IPsec VPNs**, built on top of
 FortiClient when connecting to FortiGate gateways that use the classic
 **IKEv1 Aggressive Mode + Pre-Shared Key + XAuth** setup.
 
-SwanBar does not implement IKE itself. It drives the Homebrew-installed strongSwan
-(`charon` + `swanctl`) and adds a native, Clash-style menu bar UI on top.
+SwanBar does not implement IKE itself. It ships its own build of strongSwan (`charon` +
+`swanctl`, the "VPN engine") and adds a native, Clash-style menu bar UI on top. Homebrew
+isn't needed.
 
 ## Features
 
@@ -24,47 +25,65 @@ SwanBar does not implement IKE itself. It drives the Homebrew-installed strongSw
   NAT Traversal.
 - **Secrets in the Keychain**: the PSK and XAuth password are stored in the macOS
   Keychain, never in a plain config file in your settings. When you connect they are
-  handed to strongSwan through a short-lived config file that is deleted as soon as it
-  is loaded.
+  handed to the privileged helper, which loads them into strongSwan through a root-only
+  file it deletes as soon as they're loaded.
 - **Split DNS**: internal domains are resolved through the DNS servers the gateway pushes,
   while everything else keeps using your local network's DNS.
-- **Kernel updates**: check for and install newer strongSwan versions from Settings,
-  similar to how Clash clients update their core.
+- **Bundled VPN engine**: strongSwan and OpenSSL built from pinned upstream sources, installed
+  root-owned under `/Library/SwanBar` and checked from Settings → VPN Engine.
 - **Diagnostics**: one click saves SAs, policies, interfaces, and routes to
   `~/Library/Logs/SwanBar/` for troubleshooting, with your username, local ID and gateway
   replaced by placeholders.
 
 ## Requirements
 
-- macOS 27 or later
-- [Homebrew](https://brew.sh) with strongSwan installed:
-
-  ```sh
-  brew install strongswan
-  ```
-
-- An administrator account. Starting `charon` requires root, so macOS asks for your
-  password the first time you connect after a restart.
+- macOS 27 or later on Apple silicon
+- An administrator account, once, to set up the VPN engine. After that, connecting and
+  disconnecting don't ask for a password.
 
 ## Building
 
-1. Open `SwanBar.xcodeproj` in Xcode.
-2. Build and run the `SwanBar` scheme.
-
-To produce a standalone app:
+The app, its privileged helper and the VPN engine are built with:
 
 ```sh
-xcodebuild -project SwanBar.xcodeproj -scheme SwanBar -configuration Release \
-  -derivedDataPath /tmp/SwanBarRelease build
-ditto /tmp/SwanBarRelease/Build/Products/Release/SwanBar.app /Applications/SwanBar.app
+engine/build.sh build/engine            # strongSwan + OpenSSL from pinned sources
+tools/build-app.sh build/engine build/app
 ```
 
+`engine/build.sh` needs Xcode's command line tools only (no Homebrew). The versions and
+checksums it builds are pinned in `engine/versions.env`. Running the `SwanBar` scheme from
+Xcode works for UI work, but it has no engine, so it can't connect.
+
 The build is ad-hoc signed, so it is meant for the Mac it was built on.
+
+### The VPN engine
+
+- strongSwan is configured with `--disable-defaults` and only the plugins SwanBar's setup
+  needs: `openssl nonce random kernel-pfkey kernel-pfroute kernel-libipsec osx-attr
+  socket-default vici xauth-generic unity`. IKEv1 is turned on explicitly
+  (`--enable-ikev1`; strongSwan 6.1 leaves it off by default) and IKEv2 off. OpenSSL is
+  linked statically.
+- It's compiled with the hardening flags Apple clang supports (`-fstack-protector-strong`,
+  `-D_FORTIFY_SOURCE=2`, `-ftrivial-auto-var-init=zero`), and `engine/check-engine.sh`
+  fails the build if any binary, library, plugin, rpath or config refers to Homebrew,
+  `/usr/local` or the build machine.
+- CI also builds an AddressSanitizer/UndefinedBehaviorSanitizer variant (never shipped)
+  and runs real IKEv1 Aggressive + PSK + XAuth negotiations through it against a test
+  gateway (`ci/sanitizer-test.sh`).
+- Each build writes a CycloneDX SBOM (`sbom.cdx.json`). CI and a daily workflow check it
+  against NVD (`tools/cve_scan.py`); the daily scan opens a `security` issue for each new
+  CVE. A CVE that doesn't affect SwanBar can be listed with a reason in
+  `engine/cve-allowlist`. Setting an `NVD_API_KEY` secret makes the scan faster.
+- Licenses: strongSwan is GPL-2.0-or-later and OpenSSL is Apache-2.0. Their license
+  texts are in the app (`Contents/Resources/Install/licenses`), and every release has the
+  exact source archives attached; `engine/build.sh` at the release tag builds them.
 
 ### CI and releases
 
 Every pull request to `main` runs the **CI** workflow (`.github/workflows/ci.yml`), which
-runs `swift test` and builds the app. Make its **Build and test** check required on `main`
+runs `swift test`, builds the engine (with the dependency check and CVE scan), runs the
+sanitizer negotiation test, builds the app, and installs it on a clean Mac with Homebrew
+hidden and over an older Homebrew-based setup. Make its **Build and test** check required on `main`
 (Settings → Rules → Rulesets, or branch protection) so a pull request can only be merged
 once it passes. CI doesn't run again on `main` after the merge, and the release build
 doesn't rerun the tests.
@@ -88,8 +107,8 @@ xattr -dr com.apple.quarantine /Applications/SwanBar.app
 
 ### Tests
 
-The config renderer and the secret file helper have unit tests that run without Xcode's
-app target:
+The shared core (config renderer, secret files, process runner, split DNS, install
+checks, the Homebrew migration checks) has unit tests that run without Xcode's app target:
 
 ```sh
 swift test
@@ -97,15 +116,17 @@ swift test
 
 ## Usage
 
-1. Click the SwanBar icon in the menu bar, then **Settings**.
-2. Select a profile or add a new one with **+**.
-3. Fill in the **Connection** section: name, remote gateway, pre-shared key, and XAuth
+1. Move SwanBar to Applications and open it. Click **Set Up VPN Engine…** in the popover
+   and enter your administrator password once.
+2. Click the SwanBar icon in the menu bar, then **Settings**.
+3. Select a profile or add a new one with **+**.
+4. Fill in the **Connection** section: name, remote gateway, pre-shared key, and XAuth
    username and password.
-4. Open **Advanced Settings** if your gateway uses non-default proposals. 3DES, MD5,
+5. Open **Advanced Settings** if your gateway uses non-default proposals. 3DES, MD5,
    SHA-1 and DH groups 1, 2 and 5 are only offered after you turn on **Allow legacy
    algorithms**. Add your internal domains (for example `intranet.example.com`) under **Internal domains** to
    enable split DNS.
-5. Click **Save**, then flip the toggle in the popover to connect.
+6. Click **Save**, then flip the toggle in the popover to connect.
 
 ## How it works
 
@@ -113,33 +134,60 @@ swift test
 | --- | --- |
 | Profiles | Non-secret settings are stored as JSON in `~/Library/Application Support/SwanBar/`. |
 | Secrets | PSK and XAuth password live in the Keychain under the `com.swanbar.vpn` service. |
-| strongSwan config | On connect, SwanBar renders `/opt/homebrew/etc/swanctl/conf.d/swanbar.conf` (mode `0600`), loads it with `swanctl`, and deletes it right away. On disconnect, or if connecting fails, it reloads `swanctl` so `charon` drops the connection and its secrets. |
-| Privileges | The first connect runs `ipsec start` through a standard macOS administrator prompt, then opens the `charon` control socket and `/etc/resolver` to the `admin` group so later actions don't need a password. |
+| VPN engine | strongSwan under `/Library/SwanBar/engine/versions/<id>` (with `current` pointing at the one in use), owned by root. `charon` is a LaunchDaemon that only runs while you're connected. |
+| Privileged helper | `/Library/PrivilegedHelperTools/io.github.abu-abbas.SwanBar.helper`, started on demand over XPC. It only accepts connections from the SwanBar build it was installed with (bundle ID and code hash), starts `charon` on connect, loads the connection, and on disconnect takes the tunnel down, removes split DNS and stops `charon`. It exits after 30 seconds without a client. |
+| strongSwan config | The helper renders the connection into `/Library/SwanBar/state` (root-only), loads it over `charon`'s root-only control socket, and deletes it right away. |
 | Split DNS | For each internal domain, SwanBar writes `/etc/resolver/<domain>` pointing at the VPN's DNS servers and removes it on disconnect. Only files marked `# managed by SwanBar` are ever removed. |
 
-`charon` keeps running after you disconnect so reconnecting doesn't prompt for a password
-again. If you quit SwanBar while connected, the tunnel stays up, and SwanBar picks it up
-again the next time it launches.
+If you quit SwanBar while connected, the tunnel stays up, and SwanBar picks it up again the
+next time it launches. If the tunnel is gone by then, or drops on its own, the helper
+removes split DNS and stops `charon`, which drops the credentials it held.
+
+### Moving from Homebrew's strongSwan
+
+Versions before the bundled engine drove Homebrew's strongSwan. Setting up the engine
+migrates from that:
+
+- If a VPN engine is running (a Homebrew `charon` an older SwanBar started, or SwanBar's
+  own), SwanBar asks first, because stopping it drops any tunnel that's up. Without a yes
+  nothing is stopped. The Homebrew `charon` is stopped with SIGTERM; nothing from Homebrew
+  is run as root.
+- If Homebrew's strongSwan runs as a `brew services` job, setup stops and asks you to run
+  `sudo brew services stop strongswan` first.
+- Homebrew's strongSwan is never uninstalled or changed. Settings shows a note if it's
+  still installed; remove it with `brew uninstall strongswan` if nothing else needs it.
+- `/etc/resolver` is put back to `root:wheel 755` only if it's exactly what older versions
+  set (`admin`, `775`), and only resolver files marked `# managed by SwanBar` are removed.
+  The `swanbar.conf` older versions left in Homebrew's `swanctl` folder is removed.
+- Profiles and Keychain items aren't touched. Because the new build has a different code
+  signature, macOS may ask once whether SwanBar may use its Keychain items; choose
+  **Always Allow**.
+- Setup is transactional: if any step or the final check (engine starts, required plugins
+  load, nothing from Homebrew or `/usr/local` is loaded) fails, the previous install is
+  put back. Running it again is safe.
+
+To remove SwanBar's privileged parts (not the app, profiles, Keychain items or Homebrew):
+
+```sh
+sudo /bin/bash /Applications/SwanBar.app/Contents/Resources/Install/uninstall.sh --allow-disconnect
+```
 
 ## Security notes
 
-- SwanBar is **not sandboxed**. It has to run `swanctl`, `ipsec`, `brew`, and a few system
-  tools, which App Sandbox does not allow.
-- After the first connect, members of the `admin` group can talk to `charon` and write to
-  `/etc/resolver` without a password prompt. Admin users can already do this with `sudo`,
-  but keep it in mind on shared Macs.
-- `swanbar.conf` holds the PSK and XAuth password only for the moment `swanctl` takes to
-  load it. It is created readable by your user only (`0600`), and the secrets in it are
-  Base64-encoded with strongSwan's `0s` prefix so no character in them can break the
-  config. Profile fields are validated before the file is written, and a profile with an
-  invalid value is refused with a message naming the field.
+- SwanBar is **not sandboxed**: it talks to its privileged helper and runs a few read-only
+  system tools (`ping`, `scutil`, `ifconfig`, `netstat`), which App Sandbox doesn't allow.
+  The app has the hardened runtime.
+- Everything that runs as root (helper, engine, LaunchDaemons, `/Applications/SwanBar.app`)
+  is owned by `root:wheel` and not writable by anyone else; the helper refuses to work if
+  that's no longer true. `charon`'s control socket and the connection file are root-only.
+- The connection file holds the PSK and XAuth password only for the moment it takes to
+  load it, and the secrets in it are Base64-encoded with strongSwan's `0s` prefix so no
+  character in them can break the config. Profile fields are validated first, and a
+  profile with an invalid value is refused with a message naming the field.
 - While connected, `charon` keeps the secrets in memory, because rekeying, dead peer
-  detection restarts and IKEv1 reauthentication need them. They are unloaded when you
-  disconnect, and SwanBar checks that the tunnel is really down before it says so. If the
-  tunnel drops on its own, they stay loaded until your next connect or disconnect, so a
-  DPD restart can still bring it back. If SwanBar quit or crashed while connected and the
-  tunnel is gone by the next launch, it unloads them and removes leftover split DNS files
-  then.
+  detection restarts and IKEv1 reauthentication need them. When you disconnect, or the
+  tunnel drops, `charon` is stopped, so nothing holds them and nothing listens on UDP 500
+  or 4500. SwanBar checks that the tunnel is really down before it says so.
 - Deleting a profile also deletes its PSK and XAuth password from the Keychain.
 - New profiles refuse weak algorithms (3DES, MD5, SHA-1, DH groups 1, 2 and 5) unless you
   turn on **Allow legacy algorithms** for that profile. Profiles saved by an older version
@@ -148,18 +196,24 @@ again the next time it launches.
   you turn that on under Settings → Privacy.
 - Diagnostic logs are saved readable by your user only (`0600`) in a folder only you can
   open (`0700`).
-- Every external command SwanBar runs has a time limit, so a stuck `swanctl`, `brew` or
-  `ping` can't hang the app.
+- Every external command SwanBar runs has a time limit and a cap on how much output it
+  keeps, so a stuck or chatty command can't hang the app or grow its memory. Only the 20
+  newest diagnostic logs are kept.
 
 ## Troubleshooting
 
 - **Connected but internal sites don't load**: add the internal domains under Advanced
   Settings → Internal domains. Without split DNS, macOS may resolve internal names through
   your local DNS and get public addresses instead.
+- **Set up fails or the engine looks wrong**: Settings → VPN Engine → **Check Engine**
+  starts `charon`, checks its plugins and files, and stops it. From Terminal:
+  `/Applications/SwanBar.app/Contents/MacOS/SwanBar --engine-status` or
+  `--helper-self-test`.
 - **Something else fails**: click **Diagnostics** in the popover and check the saved log
   for the `swanctl --list-sas` output, interfaces, and routes.
 
 ## Limitations
 
 - IKEv1 Aggressive Mode with PSK + XAuth is the only supported setup today.
-- Requires strongSwan from Homebrew at `/opt/homebrew`.
+- Apple silicon only; the engine is built for arm64.
+- The app and engine are ad-hoc signed and not notarized.

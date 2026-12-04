@@ -32,7 +32,21 @@ nonisolated enum DiagnosticsLogger {
 
         let url = directory.appendingPathComponent("diagnostic-\(timestamp).log")
         try SecretFile.store(contents, atPath: url.path)
+        prune(directory, keeping: maxLogs)
         return url
+    }
+
+    /// Older logs are removed so the folder doesn't grow with every capture.
+    static let maxLogs = 20
+
+    /// Keeps the newest `count` diagnostic logs (by name, which starts with the time).
+    static func prune(_ directory: URL, keeping count: Int) {
+        let fileManager = FileManager.default
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
+        let logs = names.filter { $0.hasPrefix("diagnostic-") && $0.hasSuffix(".log") }.sorted()
+        for name in logs.dropLast(count) {
+            try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 }
 

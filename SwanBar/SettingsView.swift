@@ -59,38 +59,57 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("Kernel") {
-                    if let info = viewModel.kernelVersionInfo {
-                        if info.isUpdateAvailable {
-                            Text("StrongSwan v\(info.installedVersion) → v\(info.latestVersion) available")
-                        } else {
-                            Text("StrongSwan v\(info.installedVersion) (up to date)")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text("StrongSwan version unknown")
+                Section {
+                    switch viewModel.engineState {
+                    case .ready:
+                        Text("Bundled strongSwan" + (viewModel.helperStatus?.engineID.map { " (\($0))" } ?? ""))
+                    case .notBundled:
+                        Text("This build doesn't include the VPN engine.")
                             .foregroundStyle(.secondary)
+                    case .needsInstall(let reason):
+                        Text(reason)
+                            .foregroundStyle(.orange)
+                    }
+                    if let status = viewModel.helperStatus {
+                        ForEach(status.integrityProblems, id: \.self) { problem in
+                            Label(problem, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        ForEach(status.portConflicts, id: \.self) { conflict in
+                            Label("Also using the VPN ports: \(conflict)", systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                     HStack {
                         Spacer()
-                        if viewModel.isCheckingForKernelUpdate || viewModel.isUpgradingKernel {
+                        if viewModel.isSettingUpEngine || viewModel.isCheckingEngine {
                             ProgressView()
                                 .controlSize(.small)
                         }
-                        Button("Check for Updates") {
-                            viewModel.checkForKernelUpdate()
+                        Button("Check Engine") {
+                            viewModel.checkEngine()
                         }
-                        .disabled(viewModel.isCheckingForKernelUpdate || viewModel.isUpgradingKernel)
+                        .disabled(viewModel.engineState != .ready || viewModel.isCheckingEngine || viewModel.isSettingUpEngine)
 
-                        if viewModel.kernelVersionInfo?.isUpdateAvailable == true {
-                            Button("Upgrade") {
-                                viewModel.upgradeKernel()
-                            }
-                            .disabled(viewModel.isUpgradingKernel)
+                        Button(viewModel.engineNeedsSetup ? "Set Up…" : "Reinstall…") {
+                            viewModel.setUpEngine()
                         }
+                        .disabled(viewModel.engineState == .notBundled || viewModel.isSettingUpEngine)
                     }
-                    if let kernelStatusMessage = viewModel.kernelStatusMessage {
-                        Text(kernelStatusMessage)
+                    if let engineMessage = viewModel.engineMessage {
+                        Text(engineMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                } header: {
+                    Text("VPN Engine")
+                } footer: {
+                    if !viewModel.legacyFormulae.isEmpty {
+                        Text("Homebrew's strongSwan is still installed but SwanBar no longer uses it. "
+                            + "Remove it with \"brew uninstall strongswan\" if nothing else needs it.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -103,8 +122,11 @@ struct SettingsView: View {
         }
         .frame(width: 380)
         .frame(minHeight: 420, idealHeight: 480, maxHeight: 760)
-        .onAppear {
-            viewModel.checkForKernelUpdate()
+        .task {
+            await viewModel.refreshEngineState()
+            if viewModel.engineState == .ready {
+                viewModel.helperStatus = try? await viewModel.fetchHelperStatus()
+            }
         }
     }
 }
