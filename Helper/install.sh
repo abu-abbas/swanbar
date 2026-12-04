@@ -71,7 +71,10 @@ on_exit() {
   local status=$?
   trap - EXIT
   if [ "$committing" -eq 1 ] && [ "$status" -ne 0 ]; then
-    rollback || echo "SwanBar install: the rollback didn't finish; run the installer again" >&2
+    if ! rollback; then
+      echo "SwanBar install: rollback failed. Backups are in $stage" >&2
+      stage=""
+    fi
   fi
   [ -n "$stage" ] && rm -rf "$stage"
   rm -f "$lock"
@@ -250,26 +253,31 @@ rollback() {
   say "rolling back to the previous install"
   launchctl bootout "system/$charon_label" 2>/dev/null || true
   launchctl bootout "system/$helper_label" 2>/dev/null || true
-  rm -rf "$root/engine/versions/$engine_id"
-  if [ -d "$backup/engine" ]; then mv "$backup/engine" "$root/engine/versions/$engine_id"; fi
-  if [ -n "$prev_current" ]; then
-    ln -sfh "$prev_current" "$root/engine/current"
-  else
-    rm -f "$root/engine/current"
+  if [ -d "$backup/engine" ]; then
+    rm -rf "$engine_dest" || return 1
+    mv "$backup/engine" "$engine_dest" || return 1
+  elif [ ! -d "$engine" ]; then
+    # A successful same-volume rename consumes the staged engine.
+    rm -rf "$engine_dest" || return 1
   fi
-  restore "$backup/helper" "$helper_dest"
-  restore "$backup/$helper_label.plist" "/Library/LaunchDaemons/$helper_label.plist"
-  restore "$backup/$charon_label.plist" "/Library/LaunchDaemons/$charon_label.plist"
-  restore "$backup/trusted-client" "$root/config/trusted-client"
+  if [ -n "$prev_current" ]; then
+    ln -sfh "$prev_current" "$root/engine/current" || return 1
+  else
+    rm -f "$root/engine/current" || return 1
+  fi
+  restore "$backup/helper" "$helper_dest" || return 1
+  restore "$backup/$helper_label.plist" "/Library/LaunchDaemons/$helper_label.plist" || return 1
+  restore "$backup/$charon_label.plist" "/Library/LaunchDaemons/$charon_label.plist" || return 1
+  restore "$backup/trusted-client" "$root/config/trusted-client" || return 1
   if [ -e "$backup/previous.app" ] || [ -L "$backup/previous.app" ]; then
-    rm -rf "$apps_dest"
-    mv "$backup/previous.app" "$apps_dest"
+    rm -rf "$apps_dest" || return 1
+    mv "$backup/previous.app" "$apps_dest" || return 1
   elif [ "$installed_app" -eq 1 ]; then
-    rm -rf "$apps_dest"
+    rm -rf "$apps_dest" || return 1
   fi
   if [ -n "$resolver_mode" ] && [ -d /etc/resolver ]; then
-    chown "${resolver_mode% *}" /etc/resolver
-    chmod "${resolver_mode#* }" /etc/resolver
+    chown "${resolver_mode% *}" /etc/resolver || return 1
+    chmod "${resolver_mode#* }" /etc/resolver || return 1
   fi
   if [ "$had_helper_job" -eq 1 ] && [ -e "/Library/LaunchDaemons/$helper_label.plist" ]; then
     launchctl bootstrap system "/Library/LaunchDaemons/$charon_label.plist" 2>/dev/null || true
@@ -279,6 +287,7 @@ rollback() {
   # code as root. An older SwanBar starts it again on its next connect.
   say "the previous install is back in place"
 }
+engine_dest="$root/engine/versions/$engine_id"
 committing=1
 
 # 4a. Stop the running engines. SwanBar's: launchd stops charon, which removes its SAs,
@@ -332,8 +341,8 @@ if [ "${leftover_sas:-0}" -gt 0 ]; then
 fi
 
 # 4c. Put the new install in place.
-if [ -d "$root/engine/versions/$engine_id" ]; then mv "$root/engine/versions/$engine_id" "$backup/engine"; fi
-mv "$engine" "$root/engine/versions/$engine_id"
+if [ -d "$engine_dest" ]; then mv "$engine_dest" "$backup/engine"; fi
+mv "$engine" "$engine_dest"
 ln -s "versions/$engine_id" "$root/engine/current.new"
 mv -fh "$root/engine/current.new" "$root/engine/current"
 
@@ -393,6 +402,7 @@ if [ -n "$holders" ]; then say "warning: another program also uses the VPN ports
   || die "charon's VICI socket isn't root's"
 launchctl kill SIGTERM "system/$charon_label" || true
 for _ in $(seq 1 40); do [ -z "$(job_pid "$charon_label")" ] && break; sleep 0.25; done
+[ -z "$(job_pid "$charon_label")" ] || die "charon didn't stop after the health check"
 
 # --- 6. Done: keep only the new engine -------------------------------------------------
 

@@ -74,11 +74,20 @@ supported() {
 }
 # The sanitizer build leaves _FORTIFY_SOURCE out: its checked builtins hide memory accesses
 # from ASan, and the headers declare some functions differently under it.
-harden_flags="-fstack-protector-strong -D_FORTIFY_SOURCE=2 -ftrivial-auto-var-init=zero -fno-delete-null-pointer-checks"
-if [ "$sanitize" -eq 1 ]; then harden_flags="${harden_flags/ -D_FORTIFY_SOURCE=2/}"; fi
-harden=""
-for flag in $harden_flags; do
-  if supported -O2 $flag; then harden="$harden $flag"; fi
+required_hardening=(-fstack-protector-strong)
+if [ "$sanitize" -eq 0 ]; then required_hardening+=(-D_FORTIFY_SOURCE=2); fi
+if ! supported -O2 "${required_hardening[@]}"; then
+  cat "$work/probe.log" >&2
+  echo "::error::compiler rejected required hardening flags: ${required_hardening[*]}" >&2
+  exit 1
+fi
+harden=" ${required_hardening[*]}"
+for flag in -ftrivial-auto-var-init=zero -fno-delete-null-pointer-checks; do
+  if supported -O2 "$flag"; then
+    harden="$harden $flag"
+  else
+    echo "::warning::compiler rejected optional hardening flag $flag" >&2
+  fi
 done
 sanitizers=""
 if [ "$sanitize" -eq 1 ]; then

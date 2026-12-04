@@ -225,12 +225,31 @@ expect() { # description command...
 
 echo "::group::Wrong XAuth password is refused"
 sudo "$swanctl" --load-all --clear --noprompt --file "$work/client-wrong.swanctl.conf" --uri "$client_uri"
-expect "a wrong XAuth password doesn't bring the tunnel up" \
-  bash -c "! sudo '$swanctl' --initiate --child net --ike ci --timeout 20 --uri '$client_uri'"
+wrong_status=0
+wrong_output="$(sudo "$swanctl" --initiate --child net --ike ci --timeout 20 --uri "$client_uri" 2>&1)" || wrong_status=$?
+printf '%s\n' "$wrong_output"
+expect "the connection with the wrong password failed" test "$wrong_status" -ne 0
+expect "the peer rejected XAuth" grep -Fq "XAuth authentication of 'ci-user' (myself) failed" <<< "$wrong_output"
 sudo "$swanctl" --terminate --ike ci --force --timeout 10 --uri "$client_uri" >/dev/null 2>&1 || true
 echo "::endgroup::"
 
-echo "::group::Connect, exchange traffic, rekey and disconnect (x3)"
+installed_child() {
+  awk '$1 == "net:" && $3 == "reqid" && /, INSTALLED, / { sub(/,$/, "", $2); print $2 }'
+}
+
+wait_for_rekey() {
+  local old_child="$1" current
+  for _ in $(seq 1 80); do
+    current="$(sudo "$swanctl" --list-sas --ike ci --uri "$client_uri")" || return 1
+    if installed_child <<< "$current" | awk -v old="$old_child" '$0 != old { found = 1 } END { exit !found }'; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+echo "::group::Connect, rekey and disconnect (x3)"
 sudo "$swanctl" --load-all --clear --noprompt --file "$work/client.swanctl.conf" --uri "$client_uri"
 for round in 1 2 3; do
   expect "round $round: initiate" sudo "$swanctl" --initiate --child net --ike ci --timeout 30 --uri "$client_uri"
@@ -238,9 +257,15 @@ for round in 1 2 3; do
   echo "$sas"
   expect "round $round: IKE SA established" grep -q ESTABLISHED <<< "$sas"
   expect "round $round: virtual IP from mode config" grep -q "10\.99\.0\." <<< "$sas"
-  expect "round $round: CHILD_SA installed" grep -q "INSTALLED" <<< "$sas"
+  old_child="$(installed_child <<< "$sas")"
+  expect "round $round: CHILD_SA installed" test -n "$old_child"
   expect "round $round: rekey CHILD_SA" sudo "$swanctl" --rekey --child net --uri "$client_uri"
+  if [ -n "$old_child" ]; then
+    expect "round $round: rekey installed a replacement CHILD_SA" wait_for_rekey "$old_child"
+  fi
   expect "round $round: terminate" sudo "$swanctl" --terminate --ike ci --timeout 20 --uri "$client_uri"
+  sas="$(sudo "$swanctl" --list-sas --ike ci --uri "$client_uri")"
+  expect "round $round: no remaining client SA" test -z "$sas"
 done
 echo "::endgroup::"
 
