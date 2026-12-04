@@ -54,7 +54,7 @@ cleanup() {
   if [ "$client_started" -eq 1 ]; then
     client_swanctl --terminate --ike ci --force --timeout 5 >/dev/null 2>&1
     if ! stop_client; then status=1; fi
-    if [ "${initial_route+x}" ] && ! wait_until 10 network_clean; then
+    if [ "${initial_ipsec+x}" ] && ! wait_until 10 network_clean; then
       echo "::error::macOS IPsec state, routes, DNS or virtual IP remained after charon shutdown"
       status=1
     fi
@@ -256,12 +256,25 @@ dns_clean() {
   ! grep -Fqw "$gateway_inner" <<< "$dns"
 }
 
-host_ipsec_clean() {
-  local states policies
-  states="$(sudo setkey -D)" || return 1
-  policies="$(sudo setkey -DP)" || return 1
-  ! grep -Fqw "$gateway_host" <<< "$states" &&
-    ! grep -Eq '10\.99\.0\.|10\.199\.0\.' <<< "$policies"
+mac_ipsec_snapshot() {
+  local sad spd
+  # setkey can report key material and lifetime counters. Keep only stable
+  # selectors and SA identifiers, and never print the unfiltered SAD.
+  sad="$(sudo setkey -D | awk '
+    /^[^[:space:]]/ && !/^No / { endpoints = $0 }
+    /[[:space:]]spi=/ {
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^(mode|spi|reqid)=/) printf "%s ", $i
+      }
+      print endpoints, $1
+    }
+  ' | LC_ALL=C sort)" || return 1
+  spd="$(sudo setkey -DP | awk '
+    /^[^[:space:]]/ && !/^No / { selectors = $0; policy = "" }
+    $1 ~ /^(in|out|fwd)$/ { policy = selectors " " $0; print policy }
+    $1 ~ /^(esp|ah|ipcomp)\// { print policy " " $0 }
+  ' | LC_ALL=C sort)" || return 1
+  printf '%s\n' "$sad" '--- SPD ---' "$spd"
 }
 
 endpoints_clean() {
@@ -271,9 +284,15 @@ endpoints_clean() {
 }
 
 network_clean() {
-  host_ipsec_clean && dns_clean &&
+  local ipsec
+  ipsec="$(mac_ipsec_snapshot)" || return 1
+  [ "$ipsec" = "$initial_ipsec" ] && dns_clean &&
     [ "$(route_snapshot)" = "$initial_route" ] &&
     ! ifconfig | grep -Eq 'inet 10\.99\.0\.'
+}
+
+no_direct_traffic() {
+  ! curl --noproxy '*' --silent --max-time 3 --output /dev/null "$traffic_url"
 }
 
 counter_growth() {
@@ -310,11 +329,9 @@ tunnel_traffic() {
 # Control and data paths are distinct. Establish that the payload cannot be
 # reached via ordinary routing, then observe packet and byte growth on both peers.
 initial_route="$(route_snapshot || true)"
-expect "initial endpoint SA, policy, DNS, route and VIP state is clean" endpoints_clean
-if get_http "$traffic_url" >/dev/null 2>&1; then
-  echo "::error::Tunnel payload was reachable before IPsec connected"
-  exit 1
-fi
+initial_ipsec="$(mac_ipsec_snapshot)"
+expect "both endpoints match their initial state before connecting" endpoints_clean
+expect "tunnel payload unreachable before IPsec connected" no_direct_traffic
 
 echo "::group::Wrong XAuth password is refused"
 client_swanctl --load-all --clear --noprompt --file "$work/client-wrong.swanctl.conf"
@@ -344,7 +361,8 @@ for round in 1 2 3; do
   expect "round $round: both replaced their CHILD_SA" wait_until 20 read_children "$old_client" "$old_gateway"
   expect "round $round: HTTP increased counters on both replacement CHILD_SAs" tunnel_traffic "$vip"
   expect "round $round: terminate" client_swanctl --terminate --ike ci --timeout 20
-  expect "round $round: both endpoints returned to clean state" wait_until 30 endpoints_clean
+  expect "round $round: both SAD/SPD baselines and macOS network state restored" wait_until 30 endpoints_clean
+  expect "round $round: tunnel payload unreachable after disconnect" no_direct_traffic
 done
 echo "::endgroup::"
 

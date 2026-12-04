@@ -94,6 +94,10 @@ for attempt in $(seq 1 40); do
 done
 grep -q 'loaded plugins:.*kernel-netlink' /run/stats
 swanctl --load-all --noprompt
+# Capture the kernel state with the gateway listening but before it can accept
+# a host test connection. Sockets may already have XFRM bypass policies.
+ip xfrm state list nokeys > /run/baseline.sad
+ip xfrm policy list > /run/baseline.spd
 
 # A static payload is reachable only at the protected address. Status CGI scripts
 # are bound to the outer address and expose only connection/cleanup assertions.
@@ -106,9 +110,11 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 sas="$(swanctl --list-sas --ike gw)"
 states="$(ip xfrm state list nokeys)"
 policies="$(ip xfrm policy list)"
-printf 'Content-Type: text/plain\r\n\r\n%s\n' "$sas"
-if [ -z "$sas" ] && [ -z "$states" ] && [ -z "$policies" ]; then
+printf 'Content-Type: text/plain\r\n\r\n'
+if [ -z "$sas" ] && [ "$states" = "$(cat /run/baseline.sad)" ] && [ "$policies" = "$(cat /run/baseline.spd)" ]; then
     printf '%s\n' gateway-ipsec-clean
+else
+    printf '%s\n' "$sas"
 fi
 CGI
 chmod 755 /run/status/cgi-bin/status
