@@ -176,17 +176,20 @@ jobs:
             echo "::error::Unable to query QEMU networking capabilities for the ARM64 virt machine"
             exit 1
           fi
+          socket_fallback=0
+          if grep -Eq '^[[:space:]]*socket([[:space:]]|$)' <<< "$netdev_help"; then socket_fallback=1; fi
+          echo "SWANBAR_VM_SOCKET_FALLBACK=$socket_fallback" >> "$GITHUB_ENV"
           if grep -Eq '^[[:space:]]*vmnet-host([[:space:]]|$)' <<< "$netdev_help"; then
             echo "SWANBAR_VM_BACKEND=vmnet-host" >> "$GITHUB_ENV"
-          elif grep -Eq '^[[:space:]]*socket([[:space:]]|$)' <<< "$netdev_help"; then
-            echo "Built-in vmnet-host unavailable. Installing the host-only socket_vmnet backend."
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install socket_vmnet
+          elif [ "$socket_fallback" -eq 1 ]; then
+            echo "Built-in vmnet-host unavailable. The integration test will use socket_vmnet."
             echo "SWANBAR_VM_BACKEND=socket_vmnet" >> "$GITHUB_ENV"
           else
             echo "::error::QEMU lacks vmnet-host and socket backends for isolated IPsec networking"
             exit 1
           fi
       - name: Negotiate IKEv1 Aggressive + PSK + XAuth through the sanitized charon
+        timeout-minutes: 8
         run: ci/sanitizer-test.sh build/vpn-gateway build/engine build/engine-asan
 
   vpn-data-plane:
@@ -206,6 +209,7 @@ jobs:
       - name: Install QEMU (CI only)
         run: *install-qemu
       - name: Verify production CHILD_SAs, protected traffic, rekey and cleanup
+        timeout-minutes: 8
         run: ci/sanitizer-test.sh build/vpn-gateway build/engine
 
   app:

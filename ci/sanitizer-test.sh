@@ -49,6 +49,29 @@ stop_client() {
   return 1
 }
 
+stop_vm_process() {
+  local launcher="$1" pidfile="$2" pid="$1"
+  if [ -s "$pidfile" ]; then pid="$(cat "$pidfile")"; fi
+  sudo kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! sudo kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 0.25
+  done
+  if sudo kill -0 "$pid" 2>/dev/null; then
+    echo "::warning::VM process $pid did not stop on SIGTERM"
+    sudo kill -KILL "$pid" 2>/dev/null || true
+  fi
+  wait "$launcher" 2>/dev/null || true
+}
+
+stop_gateway() {
+  if [ -n "$vm_launcher" ]; then
+    stop_vm_process "$vm_launcher" "$vm_pidfile"
+    vm_launcher=""
+    sudo rm -f "$vm_pidfile"
+  fi
+}
+
 cleanup() {
   local status=$? file
   trap - EXIT
@@ -65,21 +88,9 @@ cleanup() {
       status=1
     fi
   fi
-  if [ -n "$vm_launcher" ]; then
-    if [ -s "$vm_pidfile" ]; then
-      sudo kill -TERM "$(cat "$vm_pidfile")" 2>/dev/null
-    else
-      sudo kill -TERM "$vm_launcher" 2>/dev/null
-    fi
-    wait "$vm_launcher" 2>/dev/null
-  fi
+  stop_gateway
   if [ -n "$vmnet_launcher" ]; then
-    if [ -s "$vmnet_pidfile" ]; then
-      sudo kill -TERM "$(cat "$vmnet_pidfile")" 2>/dev/null
-    else
-      sudo kill -TERM "$vmnet_launcher" 2>/dev/null
-    fi
-    wait "$vmnet_launcher" 2>/dev/null
+    stop_vm_process "$vmnet_launcher" "$vmnet_pidfile"
   fi
   if [ "$status" -ne 0 ]; then
     while IFS= read -r file; do
@@ -88,7 +99,7 @@ cleanup() {
         sudo tail -n 250 "$file"
         echo "::endgroup::"
       fi
-    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work/gateway.log" "$work/vmnet.log"; sudo find "$work/asan" -type f)
+    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work/gateway-vmnet-host.log" "$work/gateway-socket_vmnet.log" "$work/vmnet.log"; sudo find "$work/asan" -type f)
   fi
   sudo rm -rf "$work"
   exit "$status"
@@ -116,37 +127,72 @@ wait_until() {
 
 # The host-only layer carries raw IPsec packets. TCG avoids a dependency on
 # nested hardware virtualization on hosted ARM64.
-backend="${SWANBAR_VM_BACKEND:-vmnet-host}"
-echo "Launching QEMU with TCG and $backend"
-case "$backend" in
-  vmnet-host)
-    launch_qemu=(sudo "$qemu")
-    netdev=vmnet-host,id=hostnet,isolated=on,start-address=192.168.106.1,end-address=192.168.106.10,subnet-mask=255.255.255.0
-    ;;
-  socket_vmnet)
-    socket_bin="$(brew --prefix socket_vmnet)/bin"
-    vmnet_socket="$work/vmnet.sock"
-    sudo "$socket_bin/socket_vmnet" --vmnet-mode=host --vmnet-gateway=192.168.106.1 \
-      --vmnet-dhcp-end=192.168.106.10 --socket-group="$(id -gn)" --pidfile="$vmnet_pidfile" \
-      "$vmnet_socket" > "$work/vmnet.log" 2>&1 &
-    vmnet_launcher=$!
-    wait_until 10 test -S "$vmnet_socket" || { echo "::error::socket_vmnet could not start a host-only network"; exit 1; }
-    launch_qemu=("$socket_bin/socket_vmnet_client" "$vmnet_socket" "$qemu")
-    netdev=socket,id=hostnet,fd=3
-    ;;
-  *) echo "::error::Unknown QEMU network backend: $backend"; exit 1 ;;
-esac
-"${launch_qemu[@]}" -machine virt -cpu max -accel tcg,thread=multi -smp 2 -m 512 \
-  -nodefaults -display none -serial stdio -no-reboot -pidfile "$vm_pidfile" \
-  -kernel "$gateway_out/kernel" -initrd "$gateway_out/initramfs.gz" \
-  -append 'console=ttyAMA0 rdinit=/init panic=-1 ipv6.disable=1' \
-  -netdev "$netdev" -device virtio-net-pci,netdev=hostnet > "$work/gateway.log" 2>&1 &
-vm_launcher=$!
+start_gateway() {
+  local backend="$1" netdev socket_bin vmnet_socket
+  local -a launch_qemu
+  echo "Launching QEMU with TCG and $backend"
+  case "$backend" in
+    vmnet-host)
+      launch_qemu=(sudo "$qemu")
+      netdev=vmnet-host,id=hostnet,isolated=on,start-address=192.168.106.1,end-address=192.168.106.10,subnet-mask=255.255.255.0
+      ;;
+    socket_vmnet)
+      if ! brew list --versions socket_vmnet >/dev/null; then
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install socket_vmnet
+      fi
+      socket_bin="$(brew --prefix socket_vmnet)/bin"
+      vmnet_socket="$work/vmnet.sock"
+      sudo "$socket_bin/socket_vmnet" --vmnet-mode=host --vmnet-gateway=192.168.106.1 \
+        --vmnet-dhcp-end=192.168.106.10 --socket-group="$(id -gn)" --pidfile="$vmnet_pidfile" \
+        "$vmnet_socket" > "$work/vmnet.log" 2>&1 &
+      vmnet_launcher=$!
+      wait_until 10 test -S "$vmnet_socket" || { echo "::error::socket_vmnet could not start a host-only network"; exit 1; }
+      launch_qemu=("$socket_bin/socket_vmnet_client" "$vmnet_socket" "$qemu")
+      netdev=socket,id=hostnet,fd=3
+      ;;
+    *) echo "::error::Unknown QEMU network backend: $backend"; exit 1 ;;
+  esac
+  "${launch_qemu[@]}" -machine virt -cpu max -accel tcg,thread=multi -smp 2 -m 512 \
+    -nodefaults -display none -serial stdio -no-reboot -pidfile "$vm_pidfile" \
+    -kernel "$gateway_out/kernel" -initrd "$gateway_out/initramfs.gz" \
+    -append 'console=ttyAMA0 rdinit=/init panic=-1 ipv6.disable=1' \
+    -netdev "$netdev" -device virtio-net-pci,netdev=hostnet > "$work/gateway-$backend.log" 2>&1 &
+  vm_launcher=$!
+}
 
 gateway_status() { get_http "$status_url"; }
 gateway_ready() { [ "$(gateway_status 2>/dev/null)" = gateway-ipsec-clean ]; }
-wait_until 90 gateway_ready || { echo "::error::Gateway status endpoint not reachable through $backend"; exit 1; }
-echo "Isolated Linux gateway is reachable and matches its boot SAD/SPD baseline."
+
+wait_for_gateway() {
+  local deadline=$((SECONDS + 90))
+  until gateway_ready; do
+    kill -0 "$vm_launcher" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 0.5
+  done
+}
+
+native_network_failed() {
+  local log="$work/gateway-vmnet-host.log"
+  grep -Eiq 'vmnet.*(error|fail|denied|permission|not supported|unavailable|not compiled)' "$log" ||
+    { grep -Fq 'SwanBar gateway ready' "$log" && ! gateway_status >/dev/null 2>&1; }
+}
+
+backend="${SWANBAR_VM_BACKEND:-vmnet-host}"
+start_gateway "$backend"
+if ! wait_for_gateway; then
+  if [ "$backend" = vmnet-host ] && [ "${SWANBAR_VM_SOCKET_FALLBACK:-0}" = 1 ] && native_network_failed; then
+    echo "::warning::Native vmnet-host connectivity failed. Retrying the isolated VM with socket_vmnet."
+    tail -30 "$work/gateway-vmnet-host.log"
+    stop_gateway
+    backend=socket_vmnet
+    start_gateway "$backend"
+    wait_for_gateway || { echo "::error::Gateway status endpoint not reachable through $backend"; exit 1; }
+  else
+    echo "::error::Gateway did not boot and restore its baseline through $backend"
+    exit 1
+  fi
+fi
+echo "Isolated Linux gateway is reachable through $backend and matches its boot SAD/SPD baseline."
 
 cat > "$work/client.conf" <<CONF
 include $client/etc/strongswan.conf
