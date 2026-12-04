@@ -251,7 +251,7 @@ sleep 1
 reports="$(find "$work/asan" -type f 2>/dev/null || true)"
 if [ -n "$reports" ]; then
   echo "::error::Sanitizer reports:"
-  for file in $reports; do echo "== $file"; cat "$file"; done
+  for file in $reports; do echo "== $file"; sudo cat "$file"; done
   failures=$((failures + 1))
 fi
 if grep -E "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:" "$work/client.out"; then
