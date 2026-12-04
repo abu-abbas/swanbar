@@ -50,8 +50,8 @@ stop_client() {
 }
 
 stop_vm_process() {
-  local launcher="$1" pidfile="$2" pid="$1"
-  if [ -s "$pidfile" ]; then pid="$(cat "$pidfile")"; fi
+  local launcher="$1" pidfile="$2" pid
+  pid="$(sudo cat "$pidfile" 2>/dev/null)" || pid="$launcher"
   sudo kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
     if ! sudo kill -0 "$pid" 2>/dev/null; then break; fi
@@ -77,6 +77,7 @@ cleanup() {
   trap - EXIT
   set +e
   if [ "$client_started" -eq 1 ]; then
+    if [ "$status" -ne 0 ] && [ "${initial_ipsec+x}" ]; then diagnose_network_state; fi
     client_swanctl --terminate --ike ci --force --timeout 5 >/dev/null 2>&1
     if ! stop_client; then status=1; fi
     if [ "${initial_ipsec+x}" ] && ! wait_until 10 network_clean; then
@@ -323,7 +324,9 @@ read_children() {
 }
 
 route_snapshot() {
-  route -n get "$gateway_inner" 2>/dev/null | awk '/destination:|interface:|gateway:/'
+  # macOS can clone a host route on first use. The destination label in the
+  # lookup then changes even though packets still use the same path.
+  route -n get "$gateway_inner" 2>/dev/null | awk '/interface:|gateway:/'
 }
 
 dns_clean() {
@@ -367,6 +370,23 @@ network_clean() {
     ! ifconfig | grep -Eq 'inet 10\.99\.0\.'
 }
 
+diagnose_network_state() {
+  local ipsec current_route
+  if ipsec="$(mac_ipsec_snapshot)" && [ "$ipsec" != "$initial_ipsec" ]; then
+    printf 'macOS SAD/SPD baseline:\n%s\nCurrent macOS SAD/SPD:\n%s\n' "$initial_ipsec" "$ipsec"
+  fi
+  current_route="$(route_snapshot || true)"
+  if [ "$current_route" != "$initial_route" ]; then
+    printf 'macOS route baseline:\n%s\nCurrent route:\n%s\n' "$initial_route" "$current_route"
+  fi
+  dns_clean || echo "The tunnel DNS server is still present in macOS DNS configuration."
+  ifconfig | awk '/inet 10\.99\.0\./ { print "Remaining tunnel virtual address:", $2 }'
+  if ! gateway_ready; then
+    echo "The gateway did not report its boot SAD/SPD baseline."
+    gateway_status || true
+  fi
+}
+
 no_direct_traffic() {
   ! curl --noproxy '*' --silent --max-time 3 --output /dev/null "$traffic_url"
 }
@@ -404,10 +424,10 @@ tunnel_traffic() {
 
 # Control and data paths are distinct. Establish that the payload cannot be
 # reached via ordinary routing, then observe packet and byte growth on both peers.
+expect "tunnel payload unreachable before IPsec connected" no_direct_traffic
 initial_route="$(route_snapshot || true)"
 initial_ipsec="$(mac_ipsec_snapshot)"
 expect "both endpoints match their initial state before connecting" endpoints_clean
-expect "tunnel payload unreachable before IPsec connected" no_direct_traffic
 
 echo "::group::Wrong XAuth password is refused"
 client_swanctl --load-all --clear --noprompt --file "$work/client-wrong.swanctl.conf"
