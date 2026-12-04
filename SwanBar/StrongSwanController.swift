@@ -86,16 +86,17 @@ actor StrongSwanController {
     }
 
     func isTunnelEstablished(profile: VPNProfile) async -> Bool {
+        // `try?` flattens the helper's String? into one optional.
         guard let output = try? await helper.listSAs(connectionName: profile.connectionName) else { return false }
-        return output?.contains("ESTABLISHED") == true
+        return output.contains("ESTABLISHED")
     }
 
     /// Returns nil when the IKE_SA is no longer established (e.g. dropped by the gateway).
     /// Callers check `EngineSetup.state()` first; it isn't repeated here because this runs
     /// every second while connected.
     func fetchCounters(profile: VPNProfile) async -> VPNTrafficCounters? {
-        guard let listed = try? await helper.listSAs(connectionName: profile.connectionName),
-              let output = listed, output.contains("ESTABLISHED") else {
+        guard let output = try? await helper.listSAs(connectionName: profile.connectionName),
+              output.contains("ESTABLISHED") else {
             return nil
         }
         // CHILD_SA lines look like: "in  c3b656fd, 150552 bytes, 368 packets, 2s ago"
@@ -131,7 +132,7 @@ actor StrongSwanController {
     func fetchConnectionDetails(profile: VPNProfile, lookUpPublicIP: Bool) async -> VPNConnectionDetails {
         var details = VPNConnectionDetails(virtualIP: nil, publicIP: nil, dnsServers: [], internalTestHostname: nil, internalTestResult: nil)
 
-        if let listed = try? await helper.listSAs(connectionName: profile.connectionName), let output = listed {
+        if let output = try? await helper.listSAs(connectionName: profile.connectionName) {
             // Virtual IP is the bracketed address after the local endpoint:
             // "local  'id' @ 192.0.2.10[4500] [10.0.0.5]"
             details.virtualIP = firstStringMatch(in: output, pattern: #"local\s+'[^']*'\s+@\s+\S+\s+\[([\d.]+)\]"#)

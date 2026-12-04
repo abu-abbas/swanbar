@@ -66,7 +66,12 @@ jobs="$(sysctl -n hw.ncpu)"
 # newer or older clang doesn't know is left out instead of breaking the build. PIE and
 # ASLR are always on for arm64 macOS; _FORTIFY_SOURCE adds checked string and memory
 # functions; -ftrivial-auto-var-init=zero zeroes uninitialised stack variables.
-supported() { echo 'int main(void){return 0;}' | cc -Werror "$@" -x c - -o /dev/null >/dev/null 2>&1; }
+# The probe links a real file: some linker modes (sanitizer runtimes, code signing) can't
+# write their output to /dev/null.
+supported() {
+  echo 'int main(void){return 0;}' > "$work/probe.c"
+  cc -Werror "$@" "$work/probe.c" -o "$work/probe" > "$work/probe.log" 2>&1
+}
 harden=""
 for flag in -fstack-protector-strong -D_FORTIFY_SOURCE=2 -ftrivial-auto-var-init=zero \
             -fno-delete-null-pointer-checks; do
@@ -75,7 +80,11 @@ done
 sanitizers=""
 if [ "$sanitize" -eq 1 ]; then
   sanitizers="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g"
-  supported $sanitizers || { echo "::error::this clang can't build with ASan and UBSan" >&2; exit 1; }
+  if ! supported $sanitizers; then
+    cat "$work/probe.log" >&2
+    echo "::error::this clang can't build with ASan and UBSan" >&2
+    exit 1
+  fi
 fi
 if [ "$sanitize" -eq 1 ]; then
   cflags="-O1${harden} $sanitizers"
