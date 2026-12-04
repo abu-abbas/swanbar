@@ -64,7 +64,8 @@ The build is ad-hoc signed, so it is meant for the Mac it was built on.
 Every pull request to `main` runs the **CI** workflow (`.github/workflows/ci.yml`), which
 runs `swift test` and builds the app. Make its **Build and test** check required on `main`
 (Settings → Rules → Rulesets, or branch protection) so a pull request can only be merged
-once it passes.
+once it passes. CI doesn't run again on `main` after the merge, and the release build
+doesn't rerun the tests.
 
 Releases are manual. After merging, open Actions → **Release** → **Run workflow** on
 `main` and pick which part of the version to raise (patch by default). The workflow takes

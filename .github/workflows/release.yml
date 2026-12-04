@@ -5,6 +5,7 @@ name: Release
 # needed), and the build number is the number of commits on main, so it always goes up.
 # The first release uses MARKETING_VERSION from the Xcode project (1.0 -> v1.0.0).
 # It builds SwanBar, packages it as a .dmg, tags that commit and publishes a GitHub release.
+# Tests aren't run again here: the commit on main already passed CI in its pull request.
 on:
   workflow_dispatch:
     inputs:
@@ -88,9 +89,6 @@ jobs:
           echo "Build number $build"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=$build" >> "$GITHUB_OUTPUT"
-
-      - name: Run unit tests
-        run: swift test
 
       - name: Build
         env:
