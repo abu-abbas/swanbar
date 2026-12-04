@@ -19,7 +19,7 @@ check() { # description command...
   local description="$1"; shift
   if "$@"; then echo "ok: $description"; else echo "::error::$description"; failures=$((failures + 1)); fi
 }
-job_pid() { sudo launchctl print "system/$1" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | head -n 1; }
+job_pid() { sudo launchctl print "system/$1" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | head -n 1 || true; }
 
 # Like EngineSetup.install: copy into a root-only folder, check the signature, run from there.
 install_app() { # [--allow-disconnect]
@@ -157,7 +157,7 @@ upgrade)
   verify_installed
   check "legacy cleanup removes the old swanbar.conf" "$bin" --legacy-cleanup
   check "old swanbar.conf gone" test ! -e "$prefix/etc/swanctl/conf.d/swanbar.conf"
-  running="$(for pid in $(pgrep -x charon); do lsof -a -p "$pid" -d txt -Fn | sed -n 's/^n//p'; done)"
+  running="$(for pid in $(pgrep -x charon); do lsof -a -p "$pid" -d txt -Fn | sed -n 's/^n//p' || true; done)"
   check "no Homebrew charon running ($running)" bash -c "! grep -q '$prefix' <<< '$running'"
   echo "::endgroup::"
 

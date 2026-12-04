@@ -78,20 +78,24 @@ on_exit() {
   exit "$status"
 }
 trap on_exit EXIT
+# A command that fails without saying why still says where.
+trap 'echo "SwanBar install: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 trap 'exit 1' INT TERM HUP
 
 # --- Helpers ---------------------------------------------------------------------------
 
 # Path of a process's executable, from the kernel rather than its (settable) name.
-exe_of() { lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1; }
+# Both print nothing, and succeed, when there's no such process or job: under pipefail a
+# failing lsof or launchctl would otherwise end the script silently at the assignment.
+exe_of() { lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true; }
 
-job_pid() { launchctl print "system/$1" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | head -n 1; }
+job_pid() { launchctl print "system/$1" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | head -n 1 || true; }
 
 # charon/starter processes that aren't SwanBar's own engine: in practice the Homebrew
 # charon an older SwanBar started with `ipsec start`.
 legacy_pids() {
   local pid exe
-  for pid in $(pgrep -x charon; pgrep -x starter); do
+  for pid in $(pgrep -x charon || true; pgrep -x starter || true); do
     exe="$(exe_of "$pid")"
     case "$exe" in
       "$root"/*) ;;
@@ -103,7 +107,7 @@ legacy_pids() {
 any_alive() { local pid; for pid in "$@"; do kill -0 "$pid" 2>/dev/null && return 0; done; return 1; }
 
 # "p<pid> c<command>" for each process holding UDP 500 or 4500.
-udp_ike_holders() { lsof -nP -iUDP:500 -iUDP:4500 -Fpc 2>/dev/null | paste -sd ' ' - | sed 's/ p/\np/g'; }
+udp_ike_holders() { lsof -nP -iUDP:500 -iUDP:4500 -Fpc 2>/dev/null | paste -sd ' ' - | sed 's/ p/\np/g' || true; }
 
 # Fails if anything in the privileged install isn't root:wheel, is writable by group or
 # others, is setuid/setgid, or carries an ACL, or if state/updates aren't root-only.

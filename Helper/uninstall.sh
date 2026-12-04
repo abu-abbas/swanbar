@@ -20,7 +20,7 @@ for arg in "$@"; do
 done
 [ "$(id -u)" -eq 0 ] || { echo "must run as root" >&2; exit 1; }
 
-charon_pid=$(launchctl print "system/$label.charon" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+charon_pid=$(launchctl print "system/$label.charon" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }' || true)
 if [ -n "$charon_pid" ] && [ "$allow_disconnect" -ne 1 ]; then
   echo "SwanBar's VPN engine is running (pid $charon_pid). Disconnect first, or pass --allow-disconnect." >&2
   exit 3
@@ -35,7 +35,7 @@ done
 if [ -n "$charon_pid" ]; then
   for _ in $(seq 1 40); do kill -0 "$charon_pid" 2>/dev/null || break; sleep 0.25; done
   if kill -0 "$charon_pid" 2>/dev/null; then
-    exe=$(lsof -a -p "$charon_pid" -d txt -Fn 2>/dev/null | awk '/^n/ { print substr($0, 2); exit }')
+    exe=$(lsof -a -p "$charon_pid" -d txt -Fn 2>/dev/null | awk '/^n/ { print substr($0, 2); exit }' || true)
     case "$exe" in
       "$root"/*) kill -KILL "$charon_pid" 2>/dev/null || true ;;
     esac
@@ -46,7 +46,7 @@ rm -f "/Library/PrivilegedHelperTools/$label.helper"
 if [ -L "$root" ]; then rm -f "$root"; elif [ -d "$root" ]; then rm -rf "$root"; fi
 if [ -d /etc/resolver ]; then
   for file in /etc/resolver/*; do
-    [ -f "$file" ] && [ ! -L "$file" ] && head -n 1 "$file" | grep -qx '# managed by SwanBar' && rm -f "$file"
+    if [ -f "$file" ] && [ ! -L "$file" ] && head -n 1 "$file" | grep -qx '# managed by SwanBar'; then rm -f "$file"; fi
   done
 fi
 echo "SwanBar's helper and VPN engine were removed. Homebrew, if installed, wasn't touched."

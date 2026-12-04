@@ -72,9 +72,12 @@ supported() {
   echo 'int main(void){return 0;}' > "$work/probe.c"
   cc -Werror "$@" "$work/probe.c" -o "$work/probe" > "$work/probe.log" 2>&1
 }
+# The sanitizer build leaves _FORTIFY_SOURCE out: its checked builtins hide memory accesses
+# from ASan, and the headers declare some functions differently under it.
+harden_flags="-fstack-protector-strong -D_FORTIFY_SOURCE=2 -ftrivial-auto-var-init=zero -fno-delete-null-pointer-checks"
+if [ "$sanitize" -eq 1 ]; then harden_flags="${harden_flags/ -D_FORTIFY_SOURCE=2/}"; fi
 harden=""
-for flag in -fstack-protector-strong -D_FORTIFY_SOURCE=2 -ftrivial-auto-var-init=zero \
-            -fno-delete-null-pointer-checks; do
+for flag in $harden_flags; do
   if supported -O2 $flag; then harden="$harden $flag"; fi
 done
 sanitizers=""
@@ -145,7 +148,8 @@ stage="$work/stage"
     --enable-unity \
     CFLAGS="$cflags" \
     CPPFLAGS="-I$ssl/include" \
-    LDFLAGS="-L$ssl/lib${sanitizers:+ $sanitizers}"
+    LDFLAGS="-L$ssl/lib${sanitizers:+ $sanitizers}" \
+    || { echo "::error::strongSwan's configure failed; the end of config.log:" >&2; tail -n 150 config.log >&2; exit 1; }
   # strongSwan 6 builds without IKEv1 unless asked; SwanBar's connections need it.
   for flag in USE_IKEV1; do
     grep -qE "^#define $flag( |\$)" config.h || grep -q -- "-D$flag" src/libcharon/Makefile \
