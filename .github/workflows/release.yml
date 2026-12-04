@@ -18,8 +18,9 @@ concurrency:
 
 jobs:
   build:
-    # SwanBar targets macOS 27, so the build needs Xcode 27 or later (macOS 27 SDK).
-    runs-on: macos-26
+    # SwanBar targets macOS 27, so the build needs Xcode 27 (macOS 27 SDK). The macos-26
+    # image only has Xcode 26; GitHub's `xcode-27` image runs macOS 27 with Xcode 27.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
 
