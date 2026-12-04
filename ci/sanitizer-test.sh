@@ -31,9 +31,11 @@ qemu="$(command -v qemu-system-aarch64)"
 work="$(mktemp -d /private/tmp/swanbar-ci.XXXXXX)"
 vm_pidfile="$work/gateway.pid"
 vmnet_pidfile="$work/vmnet.pid"
+esp_pidfile="$work/esp.pid"
 client_started=0
 vm_launcher=""
 vmnet_launcher=""
+esp_launcher=""
 
 client_swanctl() { sudo "$swanctl" "$@" --uri "$client_uri"; }
 get_http() { curl --noproxy '*' --fail --silent --show-error --max-time 4 "$@"; }
@@ -49,7 +51,7 @@ stop_client() {
   return 1
 }
 
-stop_vm_process() {
+stop_test_process() {
   local launcher="$1" pidfile="$2" pid
   pid="$(sudo cat "$pidfile" 2>/dev/null)" || pid="$launcher"
   sudo kill -TERM "$pid" 2>/dev/null || true
@@ -58,7 +60,7 @@ stop_vm_process() {
     sleep 0.25
   done
   if sudo kill -0 "$pid" 2>/dev/null; then
-    echo "::warning::VM process $pid did not stop on SIGTERM"
+    echo "::warning::Test process $pid did not stop on SIGTERM"
     sudo kill -KILL "$pid" 2>/dev/null || true
   fi
   wait "$launcher" 2>/dev/null || true
@@ -66,7 +68,7 @@ stop_vm_process() {
 
 stop_gateway() {
   if [ -n "$vm_launcher" ]; then
-    stop_vm_process "$vm_launcher" "$vm_pidfile"
+    stop_test_process "$vm_launcher" "$vm_pidfile"
     vm_launcher=""
     sudo rm -f "$vm_pidfile"
   fi
@@ -80,18 +82,27 @@ cleanup() {
     if [ "$status" -ne 0 ] && [ "${initial_ipsec+x}" ]; then diagnose_network_state; fi
     client_swanctl --terminate --ike ci --force --timeout 5 >/dev/null 2>&1
     if ! stop_client; then status=1; fi
-    if [ "${initial_ipsec+x}" ] && ! wait_until 10 network_clean; then
-      echo "::error::macOS IPsec state, routes, DNS or virtual IP remained after charon shutdown"
-      status=1
+    if [ "${initial_ipsec+x}" ]; then
+      if wait_until 10 network_clean; then
+        echo "Cleanup restored macOS SAD/SPD, routes, DNS and virtual IP baseline."
+      else
+        echo "::error::macOS IPsec state, routes, DNS or virtual IP remained after charon shutdown"
+        status=1
+      fi
     fi
-    if [ -n "$vm_launcher" ] && ! wait_until 10 gateway_ready; then
-      echo "::error::Gateway IPsec state remained after client shutdown or the gateway stopped responding"
-      status=1
+    if [ -n "$vm_launcher" ]; then
+      if wait_until 10 gateway_ready; then
+        echo "Cleanup restored the gateway SAD/SPD baseline."
+      else
+        echo "::error::Gateway IPsec state remained after client shutdown or the gateway stopped responding"
+        status=1
+      fi
     fi
   fi
+  if [ -n "$esp_launcher" ]; then stop_test_process "$esp_launcher" "$esp_pidfile"; fi
   stop_gateway
   if [ -n "$vmnet_launcher" ]; then
-    stop_vm_process "$vmnet_launcher" "$vmnet_pidfile"
+    stop_test_process "$vmnet_launcher" "$vmnet_pidfile"
   fi
   if [ "$status" -ne 0 ]; then
     while IFS= read -r file; do
@@ -100,7 +111,7 @@ cleanup() {
         sudo tail -n 250 "$file"
         echo "::endgroup::"
       fi
-    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work/gateway-vmnet-host.log" "$work/gateway-socket_vmnet.log" "$work/vmnet.log"; sudo find "$work/asan" -type f)
+    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work/gateway-vmnet-host.log" "$work/gateway-socket_vmnet.log" "$work/vmnet.log" "$work/esp.log"; sudo find "$work/asan" -type f)
   fi
   sudo rm -rf "$work"
   exit "$status"
@@ -385,6 +396,10 @@ diagnose_network_state() {
     echo "The gateway did not report its boot SAD/SPD baseline."
     gateway_status || true
   fi
+  if [ "${pre_rekey_esp+x}" ]; then
+    printf 'macOS ESP statistics before rekey:\n%s\nCurrent macOS ESP statistics:\n' "$pre_rekey_esp"
+    netstat -s -p ipsec || true
+  fi
 }
 
 no_direct_traffic() {
@@ -441,6 +456,11 @@ expect "failed authentication left both endpoints clean" wait_until 20 endpoints
 echo "::endgroup::"
 
 echo "::group::Connect, pass traffic, rekey, pass traffic and disconnect (x3)"
+gateway_interface="$(route -n get "$gateway_host" | awk '$1 == "interface:" { print $2 }')"
+# Capture only ESP metadata on the VM link. No IPsec keys or payload dumps.
+sudo /bin/sh -c 'echo "$$" > "$1"; shift; exec /usr/sbin/tcpdump "$@"' sh "$esp_pidfile" \
+  -l -nn -i "$gateway_interface" -s 96 "ip proto 50 and host $gateway_host" > "$work/esp.log" 2>&1 &
+esp_launcher=$!
 client_swanctl --load-all --clear --noprompt --file "$work/client.swanctl.conf"
 for round in 1 2 3; do
   expect "round $round: initiate" client_swanctl --initiate --child net --ike ci --timeout 30
@@ -453,6 +473,7 @@ for round in 1 2 3; do
   expect "round $round: HTTP increased counters on both CHILD_SAs" tunnel_traffic "$vip"
   old_client="$client_child"
   old_gateway="$gateway_child"
+  pre_rekey_esp="$(netstat -s -p ipsec 2>&1 || true)"
   expect "round $round: rekey CHILD_SA through VICI" client_swanctl --rekey --child net
   expect "round $round: both replaced their CHILD_SA" wait_until 20 read_children "$old_client" "$old_gateway"
   expect "round $round: HTTP increased counters on both replacement CHILD_SAs" tunnel_traffic "$vip"
