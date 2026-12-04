@@ -22,6 +22,17 @@ enum ProposalOptions {
         1: "modp768", 2: "modp1024", 5: "modp1536", 14: "modp2048", 15: "modp3072",
         16: "modp4096", 17: "modp6144", 18: "modp8192", 19: "ecp256", 20: "ecp384", 21: "ecp521"
     ]
+
+    /// The options to offer in a picker. Legacy algorithms are only offered when the profile
+    /// allows them, but a value that's already selected stays listed so the picker can show it.
+    static func offered(_ options: [String], allowLegacy: Bool, keeping selected: String) -> [String] {
+        guard !allowLegacy else { return options }
+        return options.filter { !VPNProfile.legacyAlgorithmKeywords.contains($0) || $0 == selected }
+    }
+
+    static func isLegacy(dhGroup: Int) -> Bool {
+        dhKeywords[dhGroup].map(VPNProfile.legacyAlgorithmKeywords.contains) ?? false
+    }
 }
 
 extension ProposalRow {
@@ -67,6 +78,7 @@ extension ProposalRow {
 struct ProposalRowEditor: View {
     let title: String
     @Binding var rows: [ProposalRow]
+    var allowLegacy: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -93,7 +105,7 @@ struct ProposalRowEditor: View {
                             .foregroundStyle(.secondary)
                             .fixedSize()
                         Picker("Encryption", selection: $row.encryption) {
-                            ForEach(ProposalOptions.encryption, id: \.self) { option in
+                            ForEach(ProposalOptions.offered(ProposalOptions.encryption, allowLegacy: allowLegacy, keeping: row.encryption), id: \.self) { option in
                                 Text(option.uppercased()).tag(option)
                             }
                         }
@@ -105,7 +117,7 @@ struct ProposalRowEditor: View {
                             .foregroundStyle(.secondary)
                             .fixedSize()
                         Picker("Authentication", selection: $row.authentication) {
-                            ForEach(ProposalOptions.authentication, id: \.self) { option in
+                            ForEach(ProposalOptions.offered(ProposalOptions.authentication, allowLegacy: allowLegacy, keeping: row.authentication), id: \.self) { option in
                                 Text(option.uppercased()).tag(option)
                             }
                         }
@@ -144,12 +156,17 @@ struct ProposalRowEditor: View {
 /// Multi-select DH group checkboxes, like FortiClient's DH Group grid.
 struct DHGroupPicker: View {
     @Binding var selectedGroups: Set<Int>
+    var allowLegacy: Bool = false
+
+    private var offeredGroups: [Int] {
+        ProposalOptions.dhGroups.filter { allowLegacy || !ProposalOptions.isLegacy(dhGroup: $0) || selectedGroups.contains($0) }
+    }
 
     private let columns = [GridItem(.adaptive(minimum: 46), spacing: 8)]
 
     var body: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
-            ForEach(ProposalOptions.dhGroups, id: \.self) { group in
+            ForEach(offeredGroups, id: \.self) { group in
                 Toggle(String(group), isOn: Binding(
                     get: { selectedGroups.contains(group) },
                     set: { isOn in

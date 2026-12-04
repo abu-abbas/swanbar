@@ -8,6 +8,7 @@ import Foundation
 enum StrongSwanError: Error, CustomStringConvertible {
     case missingSecrets
     case commandFailed(String)
+    case timedOut(command: String, seconds: Int)
 
     var description: String {
         switch self {
@@ -15,6 +16,8 @@ enum StrongSwanError: Error, CustomStringConvertible {
             return "PSK/XAuth password not set in Settings yet"
         case .commandFailed(let message):
             return message
+        case .timedOut(let command, let seconds):
+            return "\(command) didn't finish within \(seconds) seconds and was stopped"
         }
     }
 }
@@ -104,32 +107,54 @@ actor StrongSwanController {
     }
 
     /// Points each domain at the VPN's DNS servers via /etc/resolver/<domain>.
-    func applySplitDNS(domains: [String], servers: [String]) async {
-        guard !servers.isEmpty, isResolverDirectoryWritable() else { return }
+    /// Returns the domains that couldn't be set up, so the UI can say DNS for them still
+    /// goes to the local network.
+    func applySplitDNS(domains: [String], servers: [String]) async -> [String] {
+        guard !servers.isEmpty else { return [] }
+        guard isResolverDirectoryWritable() else { return domains }
+        var failed: [String] = []
         let contents = ([Self.resolverMarker] + servers.map { "nameserver \($0)" }).joined(separator: "\n") + "\n"
         for domain in domains {
             let name = domain.trimmingCharacters(in: .whitespaces).lowercased()
             // Domain names only — never let a profile value escape the resolver directory.
             guard !name.isEmpty, name.range(of: #"^[a-z0-9.-]+$"#, options: .regularExpression) != nil,
-                  !name.hasPrefix(".") else { continue }
-            let path = "\(Self.resolverDirectory)/\(name)"
-            if let existing = try? String(contentsOfFile: path, encoding: .utf8), !existing.hasPrefix(Self.resolverMarker) {
+                  !name.hasPrefix(".") else {
+                failed.append(domain)
                 continue
             }
-            try? contents.write(toFile: path, atomically: true, encoding: .utf8)
+            let path = "\(Self.resolverDirectory)/\(name)"
+            if let existing = try? String(contentsOfFile: path, encoding: .utf8), !existing.hasPrefix(Self.resolverMarker) {
+                // Another tool owns this domain's resolver file; leave it alone.
+                failed.append(domain)
+                continue
+            }
+            do {
+                try contents.write(toFile: path, atomically: true, encoding: .utf8)
+            } catch {
+                failed.append(domain)
+            }
         }
+        return failed
     }
 
-    /// Removes only resolver files SwanBar wrote.
-    func removeSplitDNS() async {
+    /// Removes only resolver files SwanBar wrote. Returns the domains whose file couldn't be
+    /// removed, which would keep sending those lookups to the VPN's DNS servers.
+    @discardableResult
+    func removeSplitDNS() async -> [String] {
         let fileManager = FileManager.default
-        guard let names = try? fileManager.contentsOfDirectory(atPath: Self.resolverDirectory) else { return }
+        guard let names = try? fileManager.contentsOfDirectory(atPath: Self.resolverDirectory) else { return [] }
+        var failed: [String] = []
         for name in names {
             let path = "\(Self.resolverDirectory)/\(name)"
             guard let contents = try? String(contentsOfFile: path, encoding: .utf8),
                   contents.hasPrefix(Self.resolverMarker) else { continue }
-            try? fileManager.removeItem(atPath: path)
+            do {
+                try fileManager.removeItem(atPath: path)
+            } catch {
+                failed.append(name)
+            }
         }
+        return failed
     }
 
     private func writeConfig(profile: VPNProfile) throws {
@@ -148,11 +173,46 @@ actor StrongSwanController {
         SecretFile.remove(atPath: Self.confPath)
     }
 
+    /// Cleans up after SwanBar quit or crashed without disconnecting, when no tunnel is up
+    /// anymore: the config file, credentials charon may still hold, and split DNS files.
+    /// Returns a description of anything that couldn't be cleaned up.
+    func cleanUpStaleState() async -> String? {
+        SecretFile.remove(atPath: Self.confPath)
+        var problems: [String] = []
+        if isDaemonRunning(), isSocketAccessible() {
+            do {
+                try unloadConfig()
+            } catch {
+                problems.append("\(error)")
+            }
+        }
+        let leftoverDNS = await removeSplitDNS()
+        if !leftoverDNS.isEmpty {
+            problems.append("Couldn't remove split DNS for \(leftoverDNS.joined(separator: ", "))")
+        }
+        return problems.isEmpty ? nil : problems.joined(separator: "\n")
+    }
+
     /// Reloads swanctl's config without swanbar.conf, so charon drops the connection and the
     /// PSK/XAuth password it loaded from it (`swanctl` unloads anything no longer in its config).
-    private func unloadConfig() {
+    private func unloadConfig() throws {
         SecretFile.remove(atPath: Self.confPath)
-        _ = try? run(Self.swanctlPath, ["--load-all"])
+        do {
+            try runChecked(Self.swanctlPath, ["--load-all"])
+        } catch {
+            throw StrongSwanError.commandFailed("Couldn't unload the VPN credentials from strongSwan: \(error)")
+        }
+    }
+
+    /// Unloads after a failed connect, and reports a failed unload along with the original
+    /// error instead of hiding it.
+    private func failedConnect(_ error: Error) -> Error {
+        do {
+            try unloadConfig()
+            return error
+        } catch let unloadError {
+            return StrongSwanError.commandFailed("\(error)\n\(unloadError)")
+        }
     }
 
     /// Returns the DNS servers the gateway pushed via mode-config.
@@ -172,25 +232,19 @@ actor StrongSwanController {
             throw error
         }
         do {
-            _ = try run(Self.swanctlPath, ["--load-all"])
+            try runChecked(Self.swanctlPath, ["--load-all"])
         } catch {
-            unloadConfig()
-            throw error
+            throw failedConnect(error)
         }
         SecretFile.remove(atPath: Self.confPath)
 
-        let initiated: (exitCode: Int32, output: String)
+        let initiated: String
         do {
-            initiated = try run(Self.swanctlPath, ["--initiate", "--ike", profile.connectionName, "--child", "net", "--timeout", "20"])
+            initiated = try runChecked(Self.swanctlPath, ["--initiate", "--ike", profile.connectionName, "--child", "net", "--timeout", "20"], timeout: 40)
         } catch {
-            unloadConfig()
-            throw error
+            throw failedConnect(error)
         }
-        guard initiated.exitCode == 0 else {
-            unloadConfig()
-            throw StrongSwanError.commandFailed(initiated.output.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return allMatches(in: initiated.output, pattern: #"installing (\S+) as DNS server"#)
+        return allMatches(in: initiated, pattern: #"installing (\S+) as DNS server"#)
     }
 
     private func allMatches(in text: String, pattern: String) -> [String] {
@@ -200,9 +254,32 @@ actor StrongSwanController {
         }
     }
 
+    /// Terminates the tunnel, then checks that it's really gone instead of trusting the exit
+    /// code (`--terminate` also fails when the gateway already dropped the SA, which is fine),
+    /// and unloads the credentials. Throws if the tunnel is still up or the credentials
+    /// couldn't be unloaded.
     func disconnect(profile: VPNProfile) async throws {
-        defer { unloadConfig() }
-        _ = try run(Self.swanctlPath, ["--terminate", "--ike", profile.connectionName])
+        let terminated = try? run(Self.swanctlPath, ["--terminate", "--ike", profile.connectionName, "--timeout", "10"], timeout: 30)
+        var problems: [String] = []
+        if isTunnelEstablished(profile: profile) {
+            let output = terminated?.output.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            problems.append("The tunnel is still up" + (output.isEmpty ? "" : ": \(output)"))
+        }
+        do {
+            try unloadConfig()
+        } catch {
+            problems.append("\(error)")
+        }
+        guard problems.isEmpty else {
+            throw StrongSwanError.commandFailed(problems.joined(separator: "\n"))
+        }
+    }
+
+    func isTunnelEstablished(profile: VPNProfile) -> Bool {
+        guard let (exitCode, output) = try? run(Self.swanctlPath, ["--list-sas", "--ike", profile.connectionName]) else {
+            return false
+        }
+        return exitCode == 0 && output.contains("ESTABLISHED")
     }
 
     /// Returns nil when the IKE_SA is no longer established (e.g. dropped by the gateway).
@@ -221,7 +298,7 @@ actor StrongSwanController {
     /// Informational only — many gateways block ICMP by policy, so a failed ping doesn't
     /// necessarily mean the IKE port is unreachable. Never blocks `connect()`.
     func isGatewayReachable(profile: VPNProfile) async -> Bool {
-        guard let result = try? runProcess("/sbin/ping", ["-c", "1", "-t", "2", profile.gateway]) else {
+        guard let result = try? runProcess("/sbin/ping", ["-c", "1", "-t", "2", profile.gateway], timeout: 10) else {
             return false
         }
         return result.exitCode == 0
@@ -230,7 +307,9 @@ actor StrongSwanController {
     /// Post-connect visibility: virtual IP, pushed DNS servers, public IP, and (if configured)
     /// whether an internal-only hostname actually resolves — a concrete signal for whether
     /// internal access is working, not just whether the IKE_SA came up.
-    func fetchConnectionDetails(profile: VPNProfile) async -> VPNConnectionDetails {
+    /// The public IP comes from api.ipify.org, so it's only looked up when the user turned
+    /// that on (`lookUpPublicIP`).
+    func fetchConnectionDetails(profile: VPNProfile, lookUpPublicIP: Bool) async -> VPNConnectionDetails {
         var details = VPNConnectionDetails(virtualIP: nil, publicIP: nil, dnsServers: [], internalTestHostname: nil, internalTestResult: nil)
 
         if let result = try? runProcess(Self.swanctlPath, ["--list-sas", "--ike", profile.connectionName]) {
@@ -265,7 +344,9 @@ actor StrongSwanController {
             }
         }
 
-        details.publicIP = await fetchPublicIP()
+        if lookUpPublicIP {
+            details.publicIP = await fetchPublicIP()
+        }
         return details
     }
 
@@ -298,7 +379,7 @@ actor StrongSwanController {
             runCapturing("/sbin/ifconfig", []),
             runCapturing("/usr/sbin/netstat", ["-rn"])
         ]
-        return header + divider + sections.joined(separator: divider)
+        return DiagnosticsRedactor.redact(header + divider + sections.joined(separator: divider), profile: profile)
     }
 
     private func runCapturing(_ executablePath: String, _ arguments: [String]) -> String {
@@ -315,7 +396,7 @@ actor StrongSwanController {
     /// checking its mihomo kernel) against what Homebrew has available.
     func checkForUpdate() async throws -> StrongSwanVersionInfo {
         let installed = installedVersion()
-        let result = try runProcess(Self.brewPath, ["outdated", "--json=v2", "strongswan"])
+        let result = try runProcess(Self.brewPath, ["outdated", "--json=v2", "strongswan"], timeout: 120)
         guard result.exitCode == 0, let data = result.stdout.data(using: .utf8) else {
             throw StrongSwanError.commandFailed("brew outdated failed: \(result.combinedOutput)")
         }
@@ -338,7 +419,7 @@ actor StrongSwanController {
     /// the new binary actually takes effect (an upgrade alone just replaces files on disk).
     func upgradeStrongSwan() async throws {
         let wasRunning = isDaemonRunning()
-        let result = try runProcess(Self.brewPath, ["upgrade", "strongswan"])
+        let result = try runProcess(Self.brewPath, ["upgrade", "strongswan"], timeout: 900)
         guard result.exitCode == 0 else {
             throw StrongSwanError.commandFailed(result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -384,7 +465,10 @@ actor StrongSwanController {
 
     /// stdout and stderr are captured on separate pipes so structured output (e.g. `brew`'s
     /// `--json` commands) can't get corrupted by unrelated hint text Homebrew prints to stderr.
-    private func runProcess(_ executablePath: String, _ arguments: [String]) throws -> ProcessResult {
+    /// Both pipes are drained at the same time, so a command that fills one pipe's buffer
+    /// while we wait on the other can't deadlock, and a command that hangs is stopped after
+    /// `timeout` seconds instead of blocking the controller forever.
+    private func runProcess(_ executablePath: String, _ arguments: [String], timeout: TimeInterval = 30) throws -> ProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -392,10 +476,28 @@ actor StrongSwanController {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
+        let stdout = PipeReader(stdoutPipe.fileHandleForReading)
+        let stderr = PipeReader(stderrPipe.fileHandleForReading)
         try process.run()
-        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            if exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 2)
+            }
+            stdout.finish(waitingUpTo: 1)
+            stderr.finish(waitingUpTo: 1)
+            let name = ([URL(fileURLWithPath: executablePath).lastPathComponent] + arguments.prefix(1)).joined(separator: " ")
+            throw StrongSwanError.timedOut(command: name, seconds: Int(timeout))
+        }
+        // A child the command left running can keep the pipe open; don't wait on it forever.
+        let stdoutData = stdout.finish(waitingUpTo: 5)
+        let stderrData = stderr.finish(waitingUpTo: 5)
         return ProcessResult(
             exitCode: process.terminationStatus,
             stdout: String(data: stdoutData, encoding: .utf8) ?? "",
@@ -404,26 +506,57 @@ actor StrongSwanController {
     }
 
     @discardableResult
-    private func run(_ executablePath: String, _ arguments: [String]) throws -> (exitCode: Int32, output: String) {
-        let result = try runProcess(executablePath, arguments)
+    private func run(_ executablePath: String, _ arguments: [String], timeout: TimeInterval = 30) throws -> (exitCode: Int32, output: String) {
+        let result = try runProcess(executablePath, arguments, timeout: timeout)
         return (result.exitCode, result.combinedOutput)
     }
 
+    /// Like `run`, but a non-zero exit status is an error instead of something every caller
+    /// has to remember to check.
     @discardableResult
-    private func runOsascript(_ script: String) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try process.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        guard process.terminationStatus == 0 else {
-            throw StrongSwanError.commandFailed(output.trimmingCharacters(in: .whitespacesAndNewlines))
+    private func runChecked(_ executablePath: String, _ arguments: [String], timeout: TimeInterval = 30) throws -> String {
+        let (exitCode, output) = try run(executablePath, arguments, timeout: timeout)
+        guard exitCode == 0 else {
+            let command = ([URL(fileURLWithPath: executablePath).lastPathComponent] + arguments.prefix(1)).joined(separator: " ")
+            let details = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw StrongSwanError.commandFailed("\(command) failed (exit \(exitCode))" + (details.isEmpty ? "" : ": \(details)"))
         }
         return output
+    }
+
+    /// The admin prompt waits for the user, so this gets a long timeout.
+    @discardableResult
+    private func runOsascript(_ script: String) throws -> String {
+        let result = try runProcess("/usr/bin/osascript", ["-e", script], timeout: 300)
+        guard result.exitCode == 0 else {
+            throw StrongSwanError.commandFailed(result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return result.stdout
+    }
+}
+
+/// Drains a pipe on a background queue so reading it never blocks reading another one.
+private nonisolated final class PipeReader: @unchecked Sendable {
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var data = Data()
+
+    init(_ handle: FileHandle) {
+        DispatchQueue.global(qos: .utility).async { [self] in
+            let read = handle.readDataToEndOfFile()
+            lock.lock()
+            data = read
+            lock.unlock()
+            done.signal()
+        }
+    }
+
+    /// Returns what was read, waiting up to `seconds` for the writer to close the pipe.
+    @discardableResult
+    func finish(waitingUpTo seconds: TimeInterval) -> Data {
+        _ = done.wait(timeout: .now() + seconds)
+        lock.lock()
+        defer { lock.unlock() }
+        return data
     }
 }

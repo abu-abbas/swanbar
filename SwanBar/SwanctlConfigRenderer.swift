@@ -38,6 +38,10 @@ nonisolated enum SwanctlConfigRenderer {
         let localID = try trimmedLocalID.isEmpty ? username : identity(trimmedLocalID, field: "Local ID")
         let ikeProposals = try tokenList(profile.ikeProposals, field: "Phase 1 proposals", extra: "_-")
         let espProposals = try tokenList(profile.espProposals, field: "Phase 2 proposals", extra: "_-")
+        if !profile.allowLegacyAlgorithms {
+            try rejectLegacy(profile.ikeProposals, field: "Phase 1 proposals")
+            try rejectLegacy(profile.espProposals, field: "Phase 2 proposals")
+        }
         let remoteTS = try tokenList(profile.remoteTrafficSelectors, field: "Remote subnets", extra: ".:/[]_-")
         let ikeLifetime = try lifetime(profile.ikeLifetimeSeconds, field: "Phase 1 key life")
         let childLifetime = try lifetime(profile.childLifetimeSeconds, field: "Phase 2 key life")
@@ -101,6 +105,14 @@ nonisolated enum SwanctlConfigRenderer {
 
     /// A bare value made only of ASCII letters, digits and `extra`. It may not start with `-`,
     /// since the connection name and gateway are also passed to `swanctl` and `ping` as arguments.
+    private static func rejectLegacy(_ proposals: [String], field: String) throws {
+        guard VPNProfile.containsLegacyAlgorithm(proposals) else { return }
+        throw SwanctlConfigError.invalidField(
+            field: field,
+            reason: "uses legacy algorithms (3DES, MD5, SHA-1 or DH group 1, 2 or 5); turn on Allow legacy algorithms to use them"
+        )
+    }
+
     private static func token(_ value: String, field: String, extra: String) throws -> String {
         let trimmed = value.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {

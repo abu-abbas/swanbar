@@ -26,6 +26,7 @@ struct ProfileEditView: View {
     @State private var childLifetimeSeconds = ""
     @State private var deadPeerDetectionEnabled = true
     @State private var forceUDPEncapsulation = true
+    @State private var allowLegacyAlgorithms = false
     @State private var psk = ""
     @State private var xauthPassword = ""
     @State private var statusMessage: String?
@@ -98,24 +99,32 @@ struct ProfileEditView: View {
                         Toggle("NAT Traversal", isOn: $forceUDPEncapsulation).padding(.vertical, 4)
                     }
 
+                    Section {
+                        Toggle("Allow legacy algorithms", isOn: $allowLegacyAlgorithms).padding(.vertical, 4)
+                    } footer: {
+                        Text("3DES, MD5, SHA-1 and DH groups 1, 2 and 5 are weak. Only turn this on if your gateway can't use anything else.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Section("Phase 1 (IKE)") {
-                        ProposalRowEditor(title: "IKE Proposal", rows: $ikeRows)
+                        ProposalRowEditor(title: "IKE Proposal", rows: $ikeRows, allowLegacy: allowLegacyAlgorithms)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("DH Group")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            DHGroupPicker(selectedGroups: $ikeDHGroups)
+                            DHGroupPicker(selectedGroups: $ikeDHGroups, allowLegacy: allowLegacyAlgorithms)
                         }
                         TextField("Key Life (seconds)", text: $ikeLifetimeSeconds).padding(.vertical, 4)
                     }
 
                     Section("Phase 2 (ESP)") {
-                        ProposalRowEditor(title: "ESP Proposal", rows: $espRows)
+                        ProposalRowEditor(title: "ESP Proposal", rows: $espRows, allowLegacy: allowLegacyAlgorithms)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("PFS DH Group (none = PFS off)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            DHGroupPicker(selectedGroups: $espDHGroups)
+                            DHGroupPicker(selectedGroups: $espDHGroups, allowLegacy: allowLegacyAlgorithms)
                         }
                         TextField("Key Life (seconds)", text: $childLifetimeSeconds).padding(.vertical, 4)
                     }
@@ -172,6 +181,7 @@ struct ProfileEditView: View {
         childLifetimeSeconds = String(profile.childLifetimeSeconds)
         deadPeerDetectionEnabled = profile.deadPeerDetectionEnabled
         forceUDPEncapsulation = profile.forceUDPEncapsulation
+        allowLegacyAlgorithms = profile.allowLegacyAlgorithms
         psk = VPNKeychainStore.get(profile.id, kind: .psk) ?? ""
         xauthPassword = VPNKeychainStore.get(profile.id, kind: .xauthPassword) ?? ""
     }
@@ -191,6 +201,13 @@ struct ProfileEditView: View {
         profile.childLifetimeSeconds = Int(childLifetimeSeconds) ?? profile.childLifetimeSeconds
         profile.deadPeerDetectionEnabled = deadPeerDetectionEnabled
         profile.forceUDPEncapsulation = forceUDPEncapsulation
+        profile.allowLegacyAlgorithms = allowLegacyAlgorithms
+
+        if profile.usesLegacyAlgorithms && !allowLegacyAlgorithms {
+            showAdvanced = true
+            statusMessage = "Couldn't save: the proposals use legacy algorithms (3DES, MD5, SHA-1 or DH group 1, 2 or 5). Pick stronger ones, or turn on Allow legacy algorithms."
+            return
+        }
 
         do {
             if !psk.isEmpty {

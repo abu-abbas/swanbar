@@ -81,7 +81,7 @@ struct MenuBarView: View {
                 .font(.caption2.bold())
                 .foregroundStyle(.secondary)
             detailRow("VPN IP", details.virtualIP ?? "—")
-            detailRow("Public IP", details.publicIP ?? "—")
+            detailRow("Public IP", viewModel.lookUpPublicIP ? (details.publicIP ?? "—") : "Off")
             detailRow("DNS Servers", details.dnsServers.isEmpty ? "—" : "\(details.dnsServers.count) configured")
             if let hostname = details.internalTestHostname {
                 detailRow(hostname, details.internalTestResult ?? "checking…")
