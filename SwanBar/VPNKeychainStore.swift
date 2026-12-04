@@ -62,6 +62,22 @@ nonisolated enum VPNKeychainStore {
         return String(data: data, encoding: .utf8)
     }
 
+    /// Removes the PSK and XAuth password stored for a profile. Secrets that were never
+    /// saved don't count as an error.
+    static func deleteSecrets(for profileID: String) throws {
+        for kind in [VPNSecretKind.psk, .xauthPassword] {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account(profileID, kind)
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw VPNKeychainError.unexpectedStatus(status)
+            }
+        }
+    }
+
     static func hasSecrets(for profileID: String) -> Bool {
         get(profileID, kind: .psk) != nil && get(profileID, kind: .xauthPassword) != nil
     }

@@ -14,8 +14,9 @@ SwanBar does not implement IKE itself. It drives the Homebrew-installed strongSw
   traffic graph, and status at a glance. No Dock icon.
 - **Connection checklist**: gateway reachability, authentication, and tunnel status
   while connecting.
-- **Connection details**: virtual IP, public IP, DNS servers pushed by the gateway, and an
-  optional internal hostname test that shows whether internal access really works.
+- **Connection details**: virtual IP, DNS servers pushed by the gateway, and an optional
+  internal hostname test that shows whether internal access really works. The public IP
+  is shown too if you turn it on under Settings → Privacy.
 - **Multiple profiles**: switch the active profile from the popover.
 - **FortiClient-style settings**: Connection Name, Remote Gateway, Pre-shared Key, and
   XAuth credentials up front. Advanced settings mirror FortiClient's Phase 1 and Phase 2
@@ -30,7 +31,8 @@ SwanBar does not implement IKE itself. It drives the Homebrew-installed strongSw
 - **Kernel updates**: check for and install newer strongSwan versions from Settings,
   similar to how Clash clients update their core.
 - **Diagnostics**: one click saves SAs, policies, interfaces, and routes to
-  `~/Library/Logs/SwanBar/` for troubleshooting.
+  `~/Library/Logs/SwanBar/` for troubleshooting, with your username, local ID and gateway
+  replaced by placeholders.
 
 ## Requirements
 
@@ -99,8 +101,9 @@ swift test
 2. Select a profile or add a new one with **+**.
 3. Fill in the **Connection** section: name, remote gateway, pre-shared key, and XAuth
    username and password.
-4. Open **Advanced Settings** if your gateway uses non-default proposals, and add your
-   internal domains (for example `intranet.example.com`) under **Internal domains** to
+4. Open **Advanced Settings** if your gateway uses non-default proposals. 3DES, MD5,
+   SHA-1 and DH groups 1, 2 and 5 are only offered after you turn on **Allow legacy
+   algorithms**. Add your internal domains (for example `intranet.example.com`) under **Internal domains** to
    enable split DNS.
 5. Click **Save**, then flip the toggle in the popover to connect.
 
@@ -132,8 +135,21 @@ again the next time it launches.
   invalid value is refused with a message naming the field.
 - While connected, `charon` keeps the secrets in memory, because rekeying, dead peer
   detection restarts and IKEv1 reauthentication need them. They are unloaded when you
-  disconnect. If the tunnel drops on its own, they stay loaded until your next connect or
-  disconnect, so a DPD restart can still bring it back.
+  disconnect, and SwanBar checks that the tunnel is really down before it says so. If the
+  tunnel drops on its own, they stay loaded until your next connect or disconnect, so a
+  DPD restart can still bring it back. If SwanBar quit or crashed while connected and the
+  tunnel is gone by the next launch, it unloads them and removes leftover split DNS files
+  then.
+- Deleting a profile also deletes its PSK and XAuth password from the Keychain.
+- New profiles refuse weak algorithms (3DES, MD5, SHA-1, DH groups 1, 2 and 5) unless you
+  turn on **Allow legacy algorithms** for that profile. Profiles saved by an older version
+  that already use them keep working with the setting on.
+- SwanBar only contacts a third-party service (api.ipify.org, to show your public IP) if
+  you turn that on under Settings → Privacy.
+- Diagnostic logs are saved readable by your user only (`0600`) in a folder only you can
+  open (`0700`).
+- Every external command SwanBar runs has a time limit, so a stuck `swanctl`, `brew` or
+  `ping` can't hang the app.
 
 ## Troubleshooting
 

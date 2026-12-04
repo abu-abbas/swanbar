@@ -37,6 +37,25 @@ struct VPNProfile: Codable, Identifiable, Equatable {
     /// Domains resolved via the VPN's pushed DNS servers (split DNS through `/etc/resolver`),
     /// e.g. "intranet.example.com". Everything else keeps using the local network's DNS.
     var splitDNSDomains: [String]
+    /// Lets the proposals use algorithms that are only there for old gateways (see
+    /// `legacyAlgorithmKeywords`). Off for new profiles; the renderer refuses legacy
+    /// algorithms unless this is on.
+    var allowLegacyAlgorithms: Bool
+
+    /// strongSwan proposal keywords for algorithms considered too weak for new setups:
+    /// 3DES, MD5, SHA-1 and the 768/1024/1536-bit MODP groups (DH 1, 2 and 5).
+    nonisolated static let legacyAlgorithmKeywords: Set<String> = ["3des", "md5", "sha1", "modp768", "modp1024", "modp1536"]
+
+    /// Whether any IKE or ESP proposal uses a legacy algorithm.
+    var usesLegacyAlgorithms: Bool {
+        Self.containsLegacyAlgorithm(ikeProposals) || Self.containsLegacyAlgorithm(espProposals)
+    }
+
+    nonisolated static func containsLegacyAlgorithm(_ proposals: [String]) -> Bool {
+        proposals.contains { proposal in
+            proposal.lowercased().split(separator: "-").contains { legacyAlgorithmKeywords.contains(String($0)) }
+        }
+    }
 
     static let `default` = VPNProfile(
         id: "default",
@@ -47,14 +66,19 @@ struct VPNProfile: Codable, Identifiable, Equatable {
         localID: "",
         remoteTrafficSelectors: ["0.0.0.0/0"],
         ikeProposals: ["aes128-sha256-modp2048", "aes256-sha256-modp2048"],
-        espProposals: ["aes128-sha1-modp2048", "aes256-sha256-modp2048"],
+        espProposals: ["aes128-sha256-modp2048", "aes256-sha256-modp2048"],
         ikeLifetimeSeconds: 86400,
         childLifetimeSeconds: 43200,
         deadPeerDetectionEnabled: true,
         forceUDPEncapsulation: true,
         internalTestHostname: "",
-        splitDNSDomains: []
+        splitDNSDomains: [],
+        allowLegacyAlgorithms: false
     )
+
+    /// ESP proposals that profiles saved before `espProposals` existed were connecting with.
+    /// Kept so such a profile keeps negotiating exactly what it did before.
+    fileprivate static let espProposalsBeforeField = ["aes128-sha1-modp2048", "aes256-sha256-modp2048"]
 }
 
 extension VPNProfile {
@@ -63,6 +87,7 @@ extension VPNProfile {
         case remoteTrafficSelectors, ikeProposals, espProposals
         case ikeLifetimeSeconds, childLifetimeSeconds, deadPeerDetectionEnabled
         case forceUDPEncapsulation, internalTestHostname, splitDNSDomains
+        case allowLegacyAlgorithms
     }
 
     /// Fields added after a profile was first saved decode with defaults, so older
@@ -78,12 +103,16 @@ extension VPNProfile {
         localID = try container.decodeIfPresent(String.self, forKey: .localID) ?? fallback.localID
         remoteTrafficSelectors = try container.decodeIfPresent([String].self, forKey: .remoteTrafficSelectors) ?? fallback.remoteTrafficSelectors
         ikeProposals = try container.decodeIfPresent([String].self, forKey: .ikeProposals) ?? fallback.ikeProposals
-        espProposals = try container.decodeIfPresent([String].self, forKey: .espProposals) ?? fallback.espProposals
+        espProposals = try container.decodeIfPresent([String].self, forKey: .espProposals) ?? VPNProfile.espProposalsBeforeField
         ikeLifetimeSeconds = try container.decodeIfPresent(Int.self, forKey: .ikeLifetimeSeconds) ?? fallback.ikeLifetimeSeconds
         childLifetimeSeconds = try container.decodeIfPresent(Int.self, forKey: .childLifetimeSeconds) ?? fallback.childLifetimeSeconds
         deadPeerDetectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .deadPeerDetectionEnabled) ?? fallback.deadPeerDetectionEnabled
         forceUDPEncapsulation = try container.decodeIfPresent(Bool.self, forKey: .forceUDPEncapsulation) ?? fallback.forceUDPEncapsulation
         internalTestHostname = try container.decodeIfPresent(String.self, forKey: .internalTestHostname) ?? fallback.internalTestHostname
         splitDNSDomains = try container.decodeIfPresent([String].self, forKey: .splitDNSDomains) ?? fallback.splitDNSDomains
+        // Profiles saved before this setting existed keep working: legacy algorithms they
+        // already use stay allowed.
+        allowLegacyAlgorithms = try container.decodeIfPresent(Bool.self, forKey: .allowLegacyAlgorithms)
+            ?? (Self.containsLegacyAlgorithm(ikeProposals) || Self.containsLegacyAlgorithm(espProposals))
     }
 }

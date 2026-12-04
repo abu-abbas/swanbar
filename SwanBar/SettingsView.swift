@@ -46,6 +46,19 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    Toggle("Show public IP address", isOn: Binding(
+                        get: { viewModel.lookUpPublicIP },
+                        set: { viewModel.lookUpPublicIP = $0 }
+                    ))
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("Looks up your public IP with api.ipify.org after connecting, which tells that service your IP address.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("Kernel") {
                     if let info = viewModel.kernelVersionInfo {
                         if info.isUpdateAvailable {

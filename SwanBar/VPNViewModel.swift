@@ -45,6 +45,13 @@ final class VPNViewModel {
     var isUpgradingKernel = false
     var kernelStatusMessage: String?
 
+    /// Looking up the public IP sends a request to a third-party service (ipify), so it's
+    /// off unless turned on in Settings.
+    var lookUpPublicIP: Bool = UserDefaults.standard.bool(forKey: VPNViewModel.lookUpPublicIPKey) {
+        didSet { UserDefaults.standard.set(lookUpPublicIP, forKey: Self.lookUpPublicIPKey) }
+    }
+    nonisolated static let lookUpPublicIPKey = "lookUpPublicIP"
+
     private let maxSamples = 60
     private let controller = StrongSwanController()
     private var pollingTask: Task<Void, Never>?
@@ -69,15 +76,23 @@ final class VPNViewModel {
 
     /// charon keeps the tunnel up when the app quits, so on launch pick up an already
     /// established SA instead of showing "Disconnected" and initiating a duplicate.
+    /// When no tunnel is up, cleans up whatever a quit or crash left behind (the config file,
+    /// credentials charon still holds, split DNS files).
     private func adoptExistingTunnel() {
         let profile = activeProfile
+        let lookUpPublicIP = lookUpPublicIP
         Task {
+            guard await controller.fetchCounters(profile: profile) != nil else {
+                if let problems = await controller.cleanUpStaleState() {
+                    lastErrorMessage = "Couldn't clean up after the last session: \(problems)"
+                }
+                return
+            }
             await controller.removeLeftoverConfig()
-            guard await controller.fetchCounters(profile: profile) != nil else { return }
             state = .connected
             connectSteps = [ConnectStep(text: "Reattached to running tunnel", isWarning: false)]
             startPolling()
-            connectionDetails = await controller.fetchConnectionDetails(profile: profile)
+            connectionDetails = await controller.fetchConnectionDetails(profile: profile, lookUpPublicIP: lookUpPublicIP)
         }
     }
 
@@ -91,7 +106,7 @@ final class VPNViewModel {
         switch state {
         case .disconnected: return lastErrorMessage ?? "Disconnected"
         case .connecting: return "Connecting…"
-        case .connected: return "Connected"
+        case .connected: return lastErrorMessage ?? "Connected"
         case .disconnecting: return "Disconnecting…"
         }
     }
@@ -126,6 +141,11 @@ final class VPNViewModel {
     }
 
     func deleteProfile(_ id: String) {
+        do {
+            try VPNKeychainStore.deleteSecrets(for: id)
+        } catch {
+            lastErrorMessage = "Couldn't delete the saved PSK and password from the Keychain: \(error)"
+        }
         profiles.removeAll { $0.id == id }
         if profiles.isEmpty {
             profiles = [.default]
@@ -206,6 +226,7 @@ final class VPNViewModel {
         connectSteps = []
         state = .connecting
         let profile = activeProfile
+        let lookUpPublicIP = lookUpPublicIP
         Task {
             let reachable = await controller.isGatewayReachable(profile: profile)
             connectSteps.append(reachable
@@ -217,16 +238,24 @@ final class VPNViewModel {
                 connectSteps.append(ConnectStep(text: "Authentication successful", isWarning: false))
                 connectSteps.append(ConnectStep(text: "VPN tunnel established", isWarning: false))
                 if !profile.splitDNSDomains.isEmpty {
-                    await controller.applySplitDNS(domains: profile.splitDNSDomains, servers: dnsServers)
-                    connectSteps.append(dnsServers.isEmpty
-                        ? ConnectStep(text: "Gateway pushed no DNS servers — split DNS skipped", isWarning: true)
-                        : ConnectStep(text: "Split DNS active for \(profile.splitDNSDomains.joined(separator: ", "))", isWarning: false))
+                    if dnsServers.isEmpty {
+                        connectSteps.append(ConnectStep(text: "Gateway pushed no DNS servers — split DNS skipped", isWarning: true))
+                    } else {
+                        let failed = await controller.applySplitDNS(domains: profile.splitDNSDomains, servers: dnsServers)
+                        let applied = profile.splitDNSDomains.filter { !failed.contains($0) }
+                        if !applied.isEmpty {
+                            connectSteps.append(ConnectStep(text: "Split DNS active for \(applied.joined(separator: ", "))", isWarning: false))
+                        }
+                        if !failed.isEmpty {
+                            connectSteps.append(ConnectStep(text: "Couldn't set up split DNS for \(failed.joined(separator: ", "))", isWarning: true))
+                        }
+                    }
                 }
                 state = .connected
                 lastCounters = nil
                 lastCountersTime = nil
                 startPolling()
-                var details = await controller.fetchConnectionDetails(profile: profile)
+                var details = await controller.fetchConnectionDetails(profile: profile, lookUpPublicIP: lookUpPublicIP)
                 // Show the servers the VPN pushed, not every resolver macOS has configured.
                 if !dnsServers.isEmpty {
                     details.dnsServers = dnsServers
@@ -245,8 +274,25 @@ final class VPNViewModel {
         pollingTask = nil
         let profile = activeProfile
         Task {
-            try? await controller.disconnect(profile: profile)
-            await controller.removeSplitDNS()
+            var problems: [String] = []
+            do {
+                try await controller.disconnect(profile: profile)
+            } catch {
+                problems.append("\(error)")
+            }
+            // If the tunnel is still up, stay connected: removing split DNS or showing
+            // "Disconnected" would hide that traffic still goes through the VPN.
+            if await controller.isTunnelEstablished(profile: profile) {
+                lastErrorMessage = "Couldn't disconnect: \(problems.joined(separator: "\n"))"
+                state = .connected
+                startPolling()
+                return
+            }
+            let leftoverDNS = await controller.removeSplitDNS()
+            if !leftoverDNS.isEmpty {
+                problems.append("Couldn't remove split DNS for \(leftoverDNS.joined(separator: ", "))")
+            }
+            lastErrorMessage = problems.isEmpty ? nil : "Disconnected, but: \(problems.joined(separator: "\n"))"
             state = .disconnected
             uploadBytesPerSecond = 0
             downloadBytesPerSecond = 0
@@ -263,8 +309,10 @@ final class VPNViewModel {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { return }
                 guard let counters = await controller.fetchCounters(profile: profile) else {
-                    await controller.removeSplitDNS()
-                    lastErrorMessage = "Tunnel dropped"
+                    // Credentials stay loaded so a DPD restart can bring the tunnel back;
+                    // they're unloaded on the next connect, disconnect or launch.
+                    let leftoverDNS = await controller.removeSplitDNS()
+                    lastErrorMessage = "Tunnel dropped" + (leftoverDNS.isEmpty ? "" : "\nCouldn't remove split DNS for \(leftoverDNS.joined(separator: ", "))")
                     state = .disconnected
                     uploadBytesPerSecond = 0
                     downloadBytesPerSecond = 0

@@ -129,6 +129,47 @@ final class SwanctlConfigRendererTests: XCTestCase {
         XCTAssertThrowsError(try SwanctlConfigRenderer.render(profile: makeProfile(), psk: "psk", xauthPassword: ""))
     }
 
+    func testRejectsLegacyAlgorithmsUnlessAllowed() throws {
+        let legacy: [(ike: [String], esp: [String], field: String)] = [
+            (["3des-sha256-modp2048"], ["aes128-sha256"], "Phase 1 proposals"),
+            (["aes128-md5-modp2048"], ["aes128-sha256"], "Phase 1 proposals"),
+            (["aes128-sha256-modp1024"], ["aes128-sha256"], "Phase 1 proposals"),
+            (["aes128-sha256-modp2048"], ["aes128-sha1"], "Phase 2 proposals"),
+            (["aes128-sha256-modp2048"], ["aes256-sha256-modp768"], "Phase 2 proposals"),
+        ]
+        for case let (ike, esp, field) in legacy {
+            var profile = makeProfile()
+            profile.ikeProposals = ike
+            profile.espProposals = esp
+            assertInvalid(profile, field: field, value: (ike + esp).joined(separator: ", "))
+
+            profile.allowLegacyAlgorithms = true
+            XCTAssertNoThrow(try SwanctlConfigRenderer.render(profile: profile, psk: "psk", xauthPassword: "pass"))
+        }
+    }
+
+    func testModernProposalsDontCountAsLegacy() {
+        XCTAssertFalse(VPNProfile.containsLegacyAlgorithm(["aes256-sha256-modp2048", "aes128-sha512-ecp256", "aes256-sha384"]))
+        XCTAssertFalse(VPNProfile.default.usesLegacyAlgorithms)
+    }
+
+    func testOlderSavedProfilesKeepTheirLegacyAlgorithms() throws {
+        let saved = """
+        {"id":"p1","displayName":"Office","connectionName":"swanbar","gateway":"vpn.example.com",
+         "xauthUsername":"alice","ikeProposals":["aes128-sha256-modp2048"]}
+        """
+        let profile = try JSONDecoder().decode(VPNProfile.self, from: Data(saved.utf8))
+        // Profiles from before espProposals existed connected with SHA-1 ESP.
+        XCTAssertEqual(profile.espProposals, ["aes128-sha1-modp2048", "aes256-sha256-modp2048"])
+        XCTAssertTrue(profile.allowLegacyAlgorithms)
+
+        let modern = """
+        {"id":"p2","displayName":"Office","connectionName":"swanbar","gateway":"vpn.example.com",
+         "xauthUsername":"alice","ikeProposals":["aes128-sha256-modp2048"],"espProposals":["aes256-sha256"]}
+        """
+        XCTAssertFalse(try JSONDecoder().decode(VPNProfile.self, from: Data(modern.utf8)).allowLegacyAlgorithms)
+    }
+
     private func assertInvalid(_ profile: VPNProfile, field: String, value: String, line: UInt = #line) {
         XCTAssertThrowsError(
             try SwanctlConfigRenderer.render(profile: profile, psk: "psk", xauthPassword: "pass"),
