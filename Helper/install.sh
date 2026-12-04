@@ -113,10 +113,12 @@ udp_ike_holders() { lsof -nP -iUDP:500 -iUDP:4500 -Fpc 2>/dev/null | paste -sd '
 # others, is setuid/setgid, or carries an ACL, or if state/updates aren't root-only.
 check_permissions() {
   local found
-  # updates/ is root-only and holds this run's staging, including a backup of whatever
-  # was at /Applications/SwanBar.app (often user-owned), so only its own mode is checked.
+  # state/ and updates/ are root-only (700, checked below), so only their own modes are
+  # checked, as the helper does: state/ holds charon's VICI socket, which strongSwan
+  # creates group-writable, and updates/ this run's staging, including a backup of
+  # whatever was at /Applications/SwanBar.app (often user-owned).
   found="$(find "$root" "$helper_dest" "/Library/LaunchDaemons/$helper_label.plist" "/Library/LaunchDaemons/$charon_label.plist" \
-    \( -path "$root/updates/*" -prune \) -o \
+    \( -path "$root/updates/*" -prune \) -o \( -path "$root/state/*" -prune \) -o \
     \( ! -user root -o ! -group wheel -o -perm -g+w -o -perm -o+w -o -perm -u+s -o -perm -g+s \) -print 2>/dev/null | head -n 5)"
   [ -z "$found" ] || { echo "$found" >&2; return 1; }
   if ls -leRA "$root/engine" "$root/config" "$root/state" "$helper_dest" 2>/dev/null | grep -qE '^ [0-9]+: ' \

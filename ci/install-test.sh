@@ -40,9 +40,10 @@ verify_installed() {
   check "helper job loaded" sudo launchctl print "system/$label.helper"
   check "charon job loaded" sudo launchctl print "system/$label.charon"
   local wrong
+  # state/ is checked as root-only below; the VICI socket in it is group-writable.
   wrong="$(sudo find "$root" "/Library/PrivilegedHelperTools/$label.helper" "/Library/LaunchDaemons/$label.helper.plist" \
     "/Library/LaunchDaemons/$label.charon.plist" "$app" \
-    \( ! -user root -o ! -group wheel -o -perm -g+w -o -perm -o+w -o -perm -u+s -o -perm -g+s \) -print | head -n 5)"
+    \( -path "$root/state/*" -prune \) -o \( ! -user root -o ! -group wheel -o -perm -g+w -o -perm -o+w -o -perm -u+s -o -perm -g+s \) -print | head -n 5)"
   check "everything privileged is root:wheel, not group/other-writable, no setuid ($wrong)" test -z "$wrong"
   check "no ACLs" bash -c "! sudo ls -leRA '$root' | grep -qE '^ [0-9]+: '"
   check "state is root-only" test "$(sudo stat -f '%Lp' "$root/state")" = 700
@@ -64,6 +65,7 @@ verify_idle_exit() {
 }
 
 verify_uninstall() {
+  sudo mkdir -p /etc/resolver # not there on a Mac that never had split DNS
   echo "$marker" | sudo tee /etc/resolver/swanbar-ci.test >/dev/null
   echo "nameserver 192.0.2.53" | sudo tee /etc/resolver/foreign-ci.test >/dev/null
   check "uninstall" sudo bash "$app/Contents/Resources/Install/uninstall.sh"
