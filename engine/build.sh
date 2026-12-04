@@ -119,6 +119,14 @@ tar -xjf "$out/strongswan-$STRONGSWAN_VERSION.tar.bz2" -C "$work"
 stage="$work/stage"
 (
   cd "$work/strongswan-$STRONGSWAN_VERSION"
+  # Source fix: kernel-pfroute copies IFNAMSIZ bytes from each interface name getifaddrs
+  # returns, reading past the end of shorter names (the ASan build caught it at startup).
+  # Copy the string instead; the struct is zeroed, so the name stays NUL-terminated.
+  pfroute=src/libcharon/plugins/kernel_pfroute/kernel_pfroute_net.c
+  [ "$(grep -c 'memcpy(iface->ifname, ifa->ifa_name, IFNAMSIZ);' "$pfroute")" = 1 ] \
+    || { echo "::error::the kernel-pfroute ifname fix no longer applies to $STRONGSWAN_VERSION" >&2; exit 1; }
+  sed -i '' 's/memcpy(iface->ifname, ifa->ifa_name, IFNAMSIZ);/strncpy(iface->ifname, ifa->ifa_name, IFNAMSIZ - 1);/' "$pfroute"
+  grep -q 'strncpy(iface->ifname, ifa->ifa_name, IFNAMSIZ - 1);' "$pfroute"
   # Only what SwanBar's connections use: IKEv1 Aggressive Mode with a PSK, XAuth, mode
   # config, unity split-include and DNS on macOS. --disable-defaults turns everything else
   # off, so certificate parsing (x509, pem, pkcs*), EAP and IKEv2 aren't there to attack.

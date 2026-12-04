@@ -51,9 +51,10 @@ tar -xzf "$engine/engine.tar.gz" -C "$resources/licenses" --strip-components 3 \
 cat > "$resources/licenses/SOURCE-OFFER.txt" <<NOTE
 SwanBar includes strongSwan $(sed -n 's/^STRONGSWAN_VERSION=//p' engine/versions.env), licensed under the
 GNU General Public License version 2 or later, and OpenSSL $(sed -n 's/^OPENSSL_VERSION=//p' engine/versions.env),
-licensed under the Apache License 2.0. The exact source archives used for this build, and
-the scripts that build them (engine/build.sh in the SwanBar repository), are attached to
-the same GitHub release as this app: https://github.com/abu-abbas/swanbar/releases
+licensed under the Apache License 2.0. The exact source archives used for this build are
+attached to the same GitHub release as this app: https://github.com/abu-abbas/swanbar/releases
+The scripts that build them, including the changes they make to strongSwan's source, are in
+engine/ of the SwanBar repository at that release's tag.
 NOTE
 
 # No sanitizer runtime may ship in the production app or engine.
