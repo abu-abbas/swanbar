@@ -32,7 +32,7 @@ gw_uri=unix:///Library/SwanBar/state/charon.vici
 client_uri=unix:///Library/SwanBar/state-asan/charon.vici
 
 # The gateway listens on the standard ports; the client on others, so IKE floats to the
-# NAT-T port as it would through a home router and ESP goes UDP-encapsulated (libipsec).
+# NAT-T port as it would through a home router and ESP goes UDP-encapsulated.
 cat > "$work/gateway.conf" <<CONF
 include $prod/etc/strongswan.conf
 charon {

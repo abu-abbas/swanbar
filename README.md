@@ -59,9 +59,9 @@ The build is ad-hoc signed, so it is meant for the Mac it was built on.
 ### The VPN engine
 
 - strongSwan is configured with `--disable-defaults` and only the plugins SwanBar's setup
-  needs: `openssl nonce random kernel-pfroute kernel-libipsec osx-attr
-  socket-default vici xauth-generic unity`, plus `kernel-pfkey` as in Homebrew's build
-  (charon unloads it, since kernel-libipsec handles ESP). IKEv1 is turned on explicitly
+  needs: `openssl nonce random kernel-pfkey kernel-pfroute osx-attr
+  socket-default vici xauth-generic unity`, the same kernel plugins as Homebrew's build, so ESP
+  stays in the macOS kernel. IKEv1 is turned on explicitly
   (`--enable-ikev1`; strongSwan 6.1 leaves it off by default) and IKEv2 off. OpenSSL is
   linked statically.
 - It's compiled with the hardening flags Apple clang supports (`-fstack-protector-strong`,

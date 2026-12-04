@@ -122,8 +122,10 @@ stage="$work/stage"
   # Only what SwanBar's connections use: IKEv1 Aggressive Mode with a PSK, XAuth, mode
   # config, unity split-include and DNS on macOS. --disable-defaults turns everything else
   # off, so certificate parsing (x509, pem, pkcs*), EAP and IKEv2 aren't there to attack.
-  # The kernel plugins are the same set Homebrew's strongSwan uses, which the older
-  # SwanBar versions connected with, so tunnels behave the same.
+  # The kernel plugins are the ones Homebrew's strongSwan uses (kernel-pfkey and
+  # kernel-pfroute, no kernel-libipsec), which the older SwanBar versions connected with,
+  # so ESP runs in the macOS kernel as before. kernel-libipsec would also make charon
+  # unload kernel-pfkey and handle ESP itself, as root.
   ./configure \
     --prefix="$prefix" \
     --sysconfdir="$prefix/etc" \
@@ -141,7 +143,6 @@ stage="$work/stage"
     --enable-random \
     --enable-kernel-pfkey \
     --enable-kernel-pfroute \
-    --enable-kernel-libipsec \
     --enable-osx-attr \
     --enable-socket-default \
     --enable-xauth-generic \
