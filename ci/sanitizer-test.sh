@@ -23,15 +23,17 @@ prod="$versions/$prod_id"
 client="$versions/$client_id"
 swanctl="$prod/sbin/swanctl"
 client_uri="unix://$state/charon.vici"
-gateway_host=192.168.106.2
+gateway_host=192.168.106.20
 gateway_inner=10.199.0.53
 status_url="http://$gateway_host:8080/cgi-bin/status"
 traffic_url="http://$gateway_inner:8080/proof"
 qemu="$(command -v qemu-system-aarch64)"
 work="$(mktemp -d /private/tmp/swanbar-ci.XXXXXX)"
 vm_pidfile="$work/gateway.pid"
+vmnet_pidfile="$work/vmnet.pid"
 client_started=0
 vm_launcher=""
+vmnet_launcher=""
 
 client_swanctl() { sudo "$swanctl" "$@" --uri "$client_uri"; }
 get_http() { curl --noproxy '*' --fail --silent --show-error --max-time 4 "$@"; }
@@ -71,6 +73,14 @@ cleanup() {
     fi
     wait "$vm_launcher" 2>/dev/null
   fi
+  if [ -n "$vmnet_launcher" ]; then
+    if [ -s "$vmnet_pidfile" ]; then
+      sudo kill -TERM "$(cat "$vmnet_pidfile")" 2>/dev/null
+    else
+      sudo kill -TERM "$vmnet_launcher" 2>/dev/null
+    fi
+    wait "$vmnet_launcher" 2>/dev/null
+  fi
   if [ "$status" -ne 0 ]; then
     while IFS= read -r file; do
       if sudo test -s "$file"; then
@@ -78,7 +88,7 @@ cleanup() {
         sudo tail -n 250 "$file"
         echo "::endgroup::"
       fi
-    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work/gateway.log"; sudo find "$work/asan" -type f)
+    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work/gateway.log" "$work/vmnet.log"; sudo find "$work/asan" -type f)
   fi
   sudo rm -rf "$work"
   exit "$status"
@@ -94,16 +104,6 @@ if [ "$client_out" != "$prod_out" ]; then
 fi
 sudo chown -R root:wheel "$versions"
 
-# TCG runs on hosted ARM64 without nested virtualization. vmnet-host carries
-# raw IPsec packets between the host and guest while keeping the guest off the Internet.
-sudo "$qemu" -machine virt -cpu max -accel tcg,thread=multi -smp 2 -m 512 \
-  -nodefaults -display none -serial stdio -no-reboot -pidfile "$vm_pidfile" \
-  -kernel "$gateway_out/kernel" -initrd "$gateway_out/initramfs.gz" \
-  -append 'console=ttyAMA0 rdinit=/init panic=-1 ipv6.disable=1' \
-  -netdev vmnet-host,id=hostnet,isolated=on,start-address=192.168.106.1,end-address=192.168.106.254,subnet-mask=255.255.255.0 \
-  -device virtio-net-pci,netdev=hostnet > "$work/gateway.log" 2>&1 &
-vm_launcher=$!
-
 wait_until() {
   local timeout="$1" deadline
   shift
@@ -114,9 +114,39 @@ wait_until() {
   done
 }
 
+# The host-only layer carries raw IPsec packets. TCG avoids a dependency on
+# nested hardware virtualization on hosted ARM64.
+backend="${SWANBAR_VM_BACKEND:-vmnet-host}"
+echo "Launching QEMU with TCG and $backend"
+case "$backend" in
+  vmnet-host)
+    launch_qemu=(sudo "$qemu")
+    netdev=vmnet-host,id=hostnet,isolated=on,start-address=192.168.106.1,end-address=192.168.106.10,subnet-mask=255.255.255.0
+    ;;
+  socket_vmnet)
+    socket_bin="$(brew --prefix socket_vmnet)/bin"
+    vmnet_socket="$work/vmnet.sock"
+    sudo "$socket_bin/socket_vmnet" --vmnet-mode=host --vmnet-gateway=192.168.106.1 \
+      --vmnet-dhcp-end=192.168.106.10 --socket-group="$(id -gn)" --pidfile="$vmnet_pidfile" \
+      "$vmnet_socket" > "$work/vmnet.log" 2>&1 &
+    vmnet_launcher=$!
+    wait_until 10 test -S "$vmnet_socket" || { echo "::error::socket_vmnet could not start a host-only network"; exit 1; }
+    launch_qemu=("$socket_bin/socket_vmnet_client" "$vmnet_socket" "$qemu")
+    netdev=socket,id=hostnet,fd=3
+    ;;
+  *) echo "::error::Unknown QEMU network backend: $backend"; exit 1 ;;
+esac
+"${launch_qemu[@]}" -machine virt -cpu max -accel tcg,thread=multi -smp 2 -m 512 \
+  -nodefaults -display none -serial stdio -no-reboot -pidfile "$vm_pidfile" \
+  -kernel "$gateway_out/kernel" -initrd "$gateway_out/initramfs.gz" \
+  -append 'console=ttyAMA0 rdinit=/init panic=-1 ipv6.disable=1' \
+  -netdev "$netdev" -device virtio-net-pci,netdev=hostnet > "$work/gateway.log" 2>&1 &
+vm_launcher=$!
+
 gateway_status() { get_http "$status_url"; }
 gateway_ready() { [ "$(gateway_status 2>/dev/null)" = gateway-ipsec-clean ]; }
-wait_until 90 gateway_ready || { echo "::error::Isolated gateway did not start"; exit 1; }
+wait_until 90 gateway_ready || { echo "::error::Gateway status endpoint not reachable through $backend"; exit 1; }
+echo "Isolated Linux gateway is reachable and matches its boot SAD/SPD baseline."
 
 cat > "$work/client.conf" <<CONF
 include $client/etc/strongswan.conf
@@ -227,8 +257,8 @@ child_counters() {
   local id="$1"
   awk -v id="$id," '
     $3 == "reqid" { child = ($1 == "net:" && $2 == id) }
-    child && $1 == "in" && $4 == "bytes," && $6 == "packets" { rx = $3; rx_packets = $5 }
-    child && $1 == "out" && $4 == "bytes," && $6 == "packets" { tx = $3; tx_packets = $5 }
+    child && $1 == "in" && $4 == "bytes," && $6 ~ /^packets,?$/ { rx = $3; rx_packets = $5 }
+    child && $1 == "out" && $4 == "bytes," && $6 ~ /^packets,?$/ { tx = $3; tx_packets = $5 }
     END {
       if (rx ~ /^[0-9]+$/ && tx ~ /^[0-9]+$/ && rx_packets ~ /^[0-9]+$/ && tx_packets ~ /^[0-9]+$/) {
         print rx, tx, rx_packets, tx_packets

@@ -157,8 +157,35 @@ jobs:
             HOMEBREW_NO_AUTO_UPDATE=1 brew install qemu
           fi
           qemu-system-aarch64 --version
-          qemu-system-aarch64 -accel help 2>&1 | grep -Eq '^[[:space:]]*tcg[[:space:]]*$'
-          qemu-system-aarch64 -netdev help 2>&1 | grep -Eq '^[[:space:]]*vmnet-host[[:space:]]*$'
+          accel_status=0
+          accel_help="$(qemu-system-aarch64 -accel help 2>&1)" || accel_status=$?
+          printf 'QEMU accelerator help (exit %s):\n%s\n' "$accel_status" "$accel_help"
+          if [ "$accel_status" -ne 0 ] || ! grep -Eq '^[[:space:]]*tcg([[:space:]]|$)' <<< "$accel_help"; then
+            echo "::error::QEMU ARM64 software acceleration (TCG) is unavailable"
+            exit 1
+          fi
+          netdev_status=0
+          netdev_help="$(qemu-system-aarch64 -netdev help 2>&1)" || netdev_status=$?
+          printf 'QEMU network help (exit %s):\n%s\n' "$netdev_status" "$netdev_help"
+          if [ "$netdev_status" -ne 0 ]; then
+            netdev_status=0
+            netdev_help="$(qemu-system-aarch64 -machine virt -netdev help 2>&1)" || netdev_status=$?
+            printf 'QEMU virt machine network help (exit %s):\n%s\n' "$netdev_status" "$netdev_help"
+          fi
+          if [ "$netdev_status" -ne 0 ]; then
+            echo "::error::Unable to query QEMU networking capabilities for the ARM64 virt machine"
+            exit 1
+          fi
+          if grep -Eq '^[[:space:]]*vmnet-host([[:space:]]|$)' <<< "$netdev_help"; then
+            echo "SWANBAR_VM_BACKEND=vmnet-host" >> "$GITHUB_ENV"
+          elif grep -Eq '^[[:space:]]*socket([[:space:]]|$)' <<< "$netdev_help"; then
+            echo "Built-in vmnet-host unavailable. Installing the host-only socket_vmnet backend."
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install socket_vmnet
+            echo "SWANBAR_VM_BACKEND=socket_vmnet" >> "$GITHUB_ENV"
+          else
+            echo "::error::QEMU lacks vmnet-host and socket backends for isolated IPsec networking"
+            exit 1
+          fi
       - name: Negotiate IKEv1 Aggressive + PSK + XAuth through the sanitized charon
         run: ci/sanitizer-test.sh build/vpn-gateway build/engine build/engine-asan
 

@@ -4,7 +4,7 @@ set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 trap 'echo "SwanBar gateway init failed"; poweroff -f' EXIT
 
-outer=192.168.106.2
+outer=192.168.106.20
 inner=10.199.0.53
 mkdir -p /proc /sys /dev /run
 mount -t proc proc /proc
