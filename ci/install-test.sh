@@ -127,7 +127,7 @@ upgrade)
   printf '%s\nnameserver 10.0.0.53\n' "$marker" | sudo tee /etc/resolver/corp.example >/dev/null
   echo "nameserver 192.0.2.53" | sudo tee /etc/resolver/foreign.example >/dev/null
   mkdir -p "$prefix/etc/swanctl/conf.d"
-  ( umask 077; printf 'connections {}\nsecrets { ike-x { secret = 0sY2k= } }\n' > "$prefix/etc/swanctl/conf.d/swanbar.conf" )
+  ( umask 077; printf 'connections {\n}\nsecrets {\n  ike-x {\n    secret = 0sY2k=\n  }\n}\n' > "$prefix/etc/swanctl/conf.d/swanbar.conf" )
   support="$HOME/Library/Application Support/SwanBar"
   mkdir -p "$support"
   printf '{"activeProfileID":"ci","profiles":[{"id":"ci","displayName":"CI"}]}\n' > "$support/profiles.json"

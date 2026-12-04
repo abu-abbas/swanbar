@@ -37,7 +37,14 @@ cat > "$work/gateway.conf" <<CONF
 include $prod/etc/strongswan.conf
 charon {
   filelog {
-    gateway { path = $work/gateway.log  time_format = %T  default = 1  ike = 2  cfg = 2  enc = 1 }
+    gateway {
+      path = $work/gateway.log
+      time_format = %T
+      default = 1
+      ike = 2
+      cfg = 2
+      enc = 1
+    }
   }
 }
 CONF
@@ -49,13 +56,22 @@ charon {
   install_virtual_ip = no
   install_routes = no
   filelog {
-    client { path = $work/client.log  time_format = %T  default = 1  ike = 2  cfg = 2  enc = 2  net = 2 }
+    client {
+      path = $work/client.log
+      time_format = %T
+      default = 1
+      ike = 2
+      cfg = 2
+      enc = 2
+      net = 2
+    }
   }
 }
 CONF
 psk="0s$(printf 'swanbar-ci-psk' | base64)"
 pass="0s$(printf 'swanbar-ci-pass' | base64)"
 wrong="0s$(printf 'not-the-password' | base64)"
+# One setting per line: strongSwan's parser reads a value up to the end of the line.
 cat > "$work/gateway.swanctl.conf" <<CONF
 connections {
   gw {
@@ -64,19 +80,45 @@ connections {
     local_addrs = 127.0.0.1
     proposals = aes256-sha256-modp2048
     pools = ci-pool
-    local-1 { auth = psk  id = gw.swanbar.test }
-    remote-1 { auth = psk  id = "ci-user" }
-    remote-2 { auth = xauth  xauth_id = "ci-user" }
-    children { net { local_ts = 10.199.0.0/24  esp_proposals = aes256-sha256 } }
+    local-1 {
+      auth = psk
+      id = gw.swanbar.test
+    }
+    remote-1 {
+      auth = psk
+      id = "ci-user"
+    }
+    remote-2 {
+      auth = xauth
+      xauth_id = "ci-user"
+    }
+    children {
+      net {
+        local_ts = 10.199.0.0/24
+        esp_proposals = aes256-sha256
+      }
+    }
   }
 }
-pools { ci-pool { addrs = 10.99.0.10-10.99.0.20  dns = 10.199.0.53 } }
+pools {
+  ci-pool {
+    addrs = 10.99.0.10-10.99.0.20
+    dns = 10.199.0.53
+  }
+}
 secrets {
-  ike-ci { id-1 = gw.swanbar.test  id-2 = "ci-user"  secret = $psk }
-  xauth-ci { id-1 = "ci-user"  secret = $pass }
+  ike-ci {
+    id-1 = gw.swanbar.test
+    id-2 = "ci-user"
+    secret = $psk
+  }
+  xauth-ci {
+    id-1 = "ci-user"
+    secret = $pass
+  }
 }
 CONF
-# The same shape SwanctlConfigRenderer writes, plus the test ports.
+# The same shape SwanctlConfigRenderer writes, plus local_addrs for the test.
 client_conf() { # xauth secret
   cat <<CONF
 connections {
@@ -88,17 +130,37 @@ connections {
     remote_addrs = 127.0.0.1
     local_addrs = 127.0.0.1
     vips = 0.0.0.0
-    local-1 { auth = psk  id = "ci-user" }
-    local-2 { auth = xauth  id = "ci-user" }
-    remote-1 { auth = psk }
+    local-1 {
+      auth = psk
+      id = "ci-user"
+    }
+    local-2 {
+      auth = xauth
+      id = "ci-user"
+    }
+    remote-1 {
+      auth = psk
+    }
     children {
-      net { remote_ts = 10.199.0.0/24  esp_proposals = aes256-sha256  rekey_time = 1200s  dpd_action = restart  start_action = none }
+      net {
+        remote_ts = 10.199.0.0/24
+        esp_proposals = aes256-sha256
+        rekey_time = 1200s
+        dpd_action = restart
+        start_action = none
+      }
     }
   }
 }
 secrets {
-  ike-ci { id-1 = 127.0.0.1  id-2 = gw.swanbar.test  id-3 = "ci-user"  secret = $psk }
-  xauth-ci { id-1 = "ci-user"  secret = $1 }
+  ike-ci {
+    id-1 = 127.0.0.1
+    secret = $psk
+  }
+  xauth-ci {
+    id-1 = "ci-user"
+    secret = $1
+  }
 }
 CONF
 }
