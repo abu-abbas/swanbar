@@ -371,7 +371,7 @@ done
 [ -n "$stats" ] || die "charon didn't answer on its VICI socket"
 loaded="$(printf '%s\n' "$stats" | sed -n 's/^loaded plugins: //p')"
 for plugin in $required_plugins; do
-  case " $loaded " in *" $plugin "*) ;; *) die "charon didn't load the $plugin plugin" ;; esac
+  case " $loaded " in *" $plugin "*) ;; *) die "charon didn't load the $plugin plugin (loaded: $loaded)" ;; esac
 done
 charon_pid="$(job_pid "$charon_label")"
 [ -n "$charon_pid" ] || die "charon isn't running"
