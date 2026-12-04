@@ -72,6 +72,7 @@ final class VPNViewModel {
     private func adoptExistingTunnel() {
         let profile = activeProfile
         Task {
+            await controller.removeLeftoverConfig()
             guard await controller.fetchCounters(profile: profile) != nil else { return }
             state = .connected
             connectSteps = [ConnectStep(text: "Reattached to running tunnel", isWarning: false)]

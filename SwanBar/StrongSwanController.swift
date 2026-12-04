@@ -137,21 +137,60 @@ actor StrongSwanController {
               let xauthPassword = VPNKeychainStore.get(profile.id, kind: .xauthPassword) else {
             throw StrongSwanError.missingSecrets
         }
-        let contents = SwanctlConfigRenderer.render(profile: profile, psk: psk, xauthPassword: xauthPassword)
-        try contents.write(toFile: Self.confPath, atomically: true, encoding: .utf8)
+        let contents = try SwanctlConfigRenderer.render(profile: profile, psk: psk, xauthPassword: xauthPassword)
+        try SecretFile.store(contents, atPath: Self.confPath)
+    }
+
+    /// Removes a swanbar.conf left on disk, e.g. by a version of SwanBar that kept it after
+    /// connecting. charon keeps whatever it already loaded in memory, so a running tunnel
+    /// isn't affected.
+    func removeLeftoverConfig() async {
+        SecretFile.remove(atPath: Self.confPath)
+    }
+
+    /// Reloads swanctl's config without swanbar.conf, so charon drops the connection and the
+    /// PSK/XAuth password it loaded from it (`swanctl` unloads anything no longer in its config).
+    private func unloadConfig() {
+        SecretFile.remove(atPath: Self.confPath)
+        _ = try? run(Self.swanctlPath, ["--load-all"])
     }
 
     /// Returns the DNS servers the gateway pushed via mode-config.
+    ///
+    /// swanbar.conf, which holds the PSK and XAuth password, only exists on disk while
+    /// `swanctl --load-all` reads it. charon keeps its own copy of the config and secrets in
+    /// memory, which is what rekeying, DPD restarts and IKEv1 reauthentication use, so the
+    /// file isn't needed once it's loaded. The in-memory copy is unloaded again on disconnect
+    /// or when connecting fails.
     @discardableResult
     func connect(profile: VPNProfile) async throws -> [String] {
         try ensureDaemonRunning()
-        try writeConfig(profile: profile)
-        _ = try run(Self.swanctlPath, ["--load-all"])
-        let (exitCode, output) = try run(Self.swanctlPath, ["--initiate", "--ike", profile.connectionName, "--child", "net", "--timeout", "20"])
-        guard exitCode == 0 else {
-            throw StrongSwanError.commandFailed(output.trimmingCharacters(in: .whitespacesAndNewlines))
+        do {
+            try writeConfig(profile: profile)
+        } catch {
+            SecretFile.remove(atPath: Self.confPath)
+            throw error
         }
-        return allMatches(in: output, pattern: #"installing (\S+) as DNS server"#)
+        do {
+            _ = try run(Self.swanctlPath, ["--load-all"])
+        } catch {
+            unloadConfig()
+            throw error
+        }
+        SecretFile.remove(atPath: Self.confPath)
+
+        let initiated: (exitCode: Int32, output: String)
+        do {
+            initiated = try run(Self.swanctlPath, ["--initiate", "--ike", profile.connectionName, "--child", "net", "--timeout", "20"])
+        } catch {
+            unloadConfig()
+            throw error
+        }
+        guard initiated.exitCode == 0 else {
+            unloadConfig()
+            throw StrongSwanError.commandFailed(initiated.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return allMatches(in: initiated.output, pattern: #"installing (\S+) as DNS server"#)
     }
 
     private func allMatches(in text: String, pattern: String) -> [String] {
@@ -162,6 +201,7 @@ actor StrongSwanController {
     }
 
     func disconnect(profile: VPNProfile) async throws {
+        defer { unloadConfig() }
         _ = try run(Self.swanctlPath, ["--terminate", "--ike", profile.connectionName])
     }
 

@@ -22,8 +22,9 @@ SwanBar does not implement IKE itself. It drives the Homebrew-installed strongSw
   options: encryption and authentication proposal rows, DH groups, key lifetimes, DPD, and
   NAT Traversal.
 - **Secrets in the Keychain**: the PSK and XAuth password are stored in the macOS
-  Keychain, never in a plain config file in your settings. They are only written into
-  strongSwan's runtime config when you connect.
+  Keychain, never in a plain config file in your settings. When you connect they are
+  handed to strongSwan through a short-lived config file that is deleted as soon as it
+  is loaded.
 - **Split DNS**: internal domains are resolved through the DNS servers the gateway pushes,
   while everything else keeps using your local network's DNS.
 - **Kernel updates**: check for and install newer strongSwan versions from Settings,
@@ -58,6 +59,34 @@ ditto /tmp/SwanBarRelease/Build/Products/Release/SwanBar.app /Applications/SwanB
 
 The build is ad-hoc signed, so it is meant for the Mac it was built on.
 
+### Releases
+
+Pushing a version tag builds SwanBar on GitHub Actions, packages it as a `.dmg` and
+publishes it as a GitHub release (see `.github/workflows/release.yml`):
+
+```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Running the **Release** workflow by hand builds the `.dmg` as a workflow artifact without
+publishing a release. The release build is ad-hoc signed and not notarized, so macOS blocks
+it on first launch. Allow it under System Settings → Privacy & Security → **Open Anyway**,
+or remove the quarantine flag:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/SwanBar.app
+```
+
+### Tests
+
+The config renderer and the secret file helper have unit tests that run without Xcode's
+app target:
+
+```sh
+swift test
+```
+
 ## Usage
 
 1. Click the SwanBar icon in the menu bar, then **Settings**.
@@ -75,7 +104,7 @@ The build is ad-hoc signed, so it is meant for the Mac it was built on.
 | --- | --- |
 | Profiles | Non-secret settings are stored as JSON in `~/Library/Application Support/SwanBar/`. |
 | Secrets | PSK and XAuth password live in the Keychain under the `com.swanbar.vpn` service. |
-| strongSwan config | On connect, SwanBar renders `/opt/homebrew/etc/swanctl/conf.d/swanbar.conf` and loads it with `swanctl`. |
+| strongSwan config | On connect, SwanBar renders `/opt/homebrew/etc/swanctl/conf.d/swanbar.conf` (mode `0600`), loads it with `swanctl`, and deletes it right away. On disconnect, or if connecting fails, it reloads `swanctl` so `charon` drops the connection and its secrets. |
 | Privileges | The first connect runs `ipsec start` through a standard macOS administrator prompt, then opens the `charon` control socket and `/etc/resolver` to the `admin` group so later actions don't need a password. |
 | Split DNS | For each internal domain, SwanBar writes `/etc/resolver/<domain>` pointing at the VPN's DNS servers and removes it on disconnect. Only files marked `# managed by SwanBar` are ever removed. |
 
@@ -90,8 +119,15 @@ again the next time it launches.
 - After the first connect, members of the `admin` group can talk to `charon` and write to
   `/etc/resolver` without a password prompt. Admin users can already do this with `sudo`,
   but keep it in mind on shared Macs.
-- While connected, `swanbar.conf` contains the PSK and XAuth password so strongSwan can
-  read them.
+- `swanbar.conf` holds the PSK and XAuth password only for the moment `swanctl` takes to
+  load it. It is created readable by your user only (`0600`), and the secrets in it are
+  Base64-encoded with strongSwan's `0s` prefix so no character in them can break the
+  config. Profile fields are validated before the file is written, and a profile with an
+  invalid value is refused with a message naming the field.
+- While connected, `charon` keeps the secrets in memory, because rekeying, dead peer
+  detection restarts and IKEv1 reauthentication need them. They are unloaded when you
+  disconnect. If the tunnel drops on its own, they stay loaded until your next connect or
+  disconnect, so a DPD restart can still bring it back.
 
 ## Troubleshooting
 

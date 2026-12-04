@@ -1,0 +1,107 @@
+name: Release
+
+# Push a version tag (for example `git tag v1.0.0 && git push origin v1.0.0`) to build
+# SwanBar, package it as a .dmg and publish it as a GitHub release.
+# Running the workflow by hand builds the .dmg and keeps it as a workflow artifact only.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # SwanBar targets macOS 27, so the build needs Xcode 27 or later (macOS 27 SDK).
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Using $xcode"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::SwanBar needs the macOS 27 SDK (Xcode 27), but this runner only has $sdk."
+            exit 1
+          fi
+
+      - name: Work out version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            version="${REF_NAME#v}"
+          else
+            version="0.0.0-dev.$RUN_NUMBER"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9A-Za-z.+-]+$'; then
+            echo "::error::Unexpected version '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # CFBundleShortVersionString only accepts digits and dots.
+          echo "marketing=$(printf '%s' "$version" | sed -E 's/^([0-9]+(\.[0-9]+){0,2}).*/\1/; s/^[^0-9].*$/0.0.0/')" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build
+        env:
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          xcodebuild -project SwanBar.xcodeproj -scheme SwanBar -configuration Release \
+            -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+            build
+
+      - name: Package .dmg
+        id: dmg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          app="build/DerivedData/Build/Products/Release/SwanBar.app"
+          codesign --verify --deep --strict "$app"
+          staging="build/dmg"
+          mkdir -p "$staging"
+          ditto "$app" "$staging/SwanBar.app"
+          ln -s /Applications "$staging/Applications"
+          dmg="build/SwanBar-$VERSION.dmg"
+          hdiutil create -volname "SwanBar" -srcfolder "$staging" -fs HFS+ -format UDZO -ov "$dmg"
+          shasum -a 256 "$dmg" | tee "$dmg.sha256"
+          echo "path=$dmg" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwanBar-${{ steps.version.outputs.version }}
+          path: |
+            ${{ steps.dmg.outputs.path }}
+            ${{ steps.dmg.outputs.path }}.sha256
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          DMG: ${{ steps.dmg.outputs.path }}
+        run: |
+          gh release create "$TAG" "$DMG" "$DMG.sha256" \
+            --title "SwanBar $TAG" \
+            --generate-notes \
+            --verify-tag
