@@ -93,9 +93,10 @@ public nonisolated enum OTAPrivilegedStaging {
               let information = signed as? [String: Any],
               let hash = information[kSecCodeInfoUnique as String] as? Data,
               hash.map({ String(format: "%02x", $0) }).joined() == baseline.cdhash,
-              let bundle = Bundle(url: app),
-              bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String == String(baseline.build),
-              bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == baseline.version else {
+              let plistBytes = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
+              let plist = try? PropertyListSerialization.propertyList(from: plistBytes, format: nil) as? [String: Any],
+              plist["CFBundleVersion"] as? String == String(baseline.build),
+              plist["CFBundleShortVersionString"] as? String == baseline.version else {
             throw StagingError.untrustedInstallation
         }
         return baseline
