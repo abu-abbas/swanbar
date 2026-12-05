@@ -29,6 +29,7 @@ nonisolated enum EngineSetup {
         case cancelled
         case engineRunning(String)
         case homebrewService(String)
+        case rollbackFailed(String)
         case failed(String)
 
         var description: String {
@@ -40,6 +41,8 @@ nonisolated enum EngineSetup {
             case .homebrewService:
                 return "Homebrew's strongSwan runs as a system service. Stop it in Terminal with "
                     + "\"sudo brew services stop strongswan\", then set up again. Homebrew's strongSwan stays installed."
+            case .rollbackFailed:
+                return "Setup failed and SwanBar couldn’t fully restore the previous installation. Recovery backups were kept."
             case .failed:
                 return "SwanBar couldn’t set up the VPN engine."
             }
@@ -49,7 +52,8 @@ nonisolated enum EngineSetup {
             switch self {
             case .cancelled:
                 return nil
-            case .engineRunning(let output), .homebrewService(let output), .failed(let output):
+            case .engineRunning(let output), .homebrewService(let output),
+                 .rollbackFailed(let output), .failed(let output):
                 return output
             }
         }
@@ -111,26 +115,12 @@ nonisolated enum EngineSetup {
         guard let expectedCDHash = ownCDHash() else {
             throw InstallError.failed("Couldn’t read the running app’s code signature.")
         }
-        let bundle = Bundle.main.bundlePath
-        let translocationNote = Bundle.main.bundleURL.pathComponents.contains("AppTranslocation")
-            ? "printf '%s\\n' 'SwanBar is running from App Translocation. Setup will use a private copy of the running app.'; "
-            : ""
-        // The app is copied into a folder only root can open, its signature is checked
-        // there, and the installer runs from that copy.
-        let command = """
-        set -e; export LC_ALL=C; t=$(/usr/bin/mktemp -d /private/var/tmp/swanbar-install.XXXXXX); \
-        trap '/bin/rm -rf "$t"' EXIT; \
-        \(translocationNote)\
-        /usr/bin/ditto \(shellQuote(bundle)) "$t/SwanBar.app"; \
-        /usr/sbin/chown -RP root:wheel "$t/SwanBar.app"; \
-        /usr/bin/codesign --verify --deep --strict "$t/SwanBar.app"; \
-        signature=$(/usr/bin/codesign -dvvv "$t/SwanBar.app" 2>&1); \
-        cdhash=$(printf '%s\\n' "$signature" | /usr/bin/sed -n 's/^CDHash=//p'); \
-        if [ "$cdhash" != \(shellQuote(expectedCDHash)) ]; then \
-            printf '%s\\n' 'The staged app does not match the running app’s code signature.' >&2; exit 1; \
-        fi; \
-        /bin/bash "$t/SwanBar.app/Contents/Resources/Install/install.sh" \(allowDisconnect ? "--allow-disconnect " : "")"$t/SwanBar.app" 2>&1
-        """
+        let command = InstallCommand.make(
+            bundlePath: Bundle.main.bundlePath,
+            expectedCDHash: expectedCDHash,
+            allowDisconnect: allowDisconnect,
+            isTranslocated: Bundle.main.bundleURL.pathComponents.contains("AppTranslocation")
+        )
         let script = "do shell script \"\(appleScriptEscape(command))\" with administrator privileges "
             + "with prompt \"SwanBar needs to install its VPN engine.\""
         let result = try ProcessRunner.run("/usr/bin/osascript", ["-e", script], timeout: 900)
@@ -146,6 +136,7 @@ nonisolated enum EngineSetup {
         if output.hasSuffix("(-128)") { throw InstallError.cancelled }
         if output.hasSuffix("(3)") { throw InstallError.engineRunning(output) }
         if output.hasSuffix("(4)") { throw InstallError.homebrewService(output) }
+        if output.hasSuffix("(5)") { throw InstallError.rollbackFailed(output) }
         throw InstallError.failed(output.isEmpty ? "The installer exited with status \(result.exitCode)." : output)
     }
 
@@ -178,11 +169,7 @@ nonisolated enum EngineSetup {
         return result.stdout.range(of: #"(?m)^\s*pid = \d+$"#, options: .regularExpression) != nil
     }
 
-    static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    static func appleScriptEscape(_ value: String) -> String {
+    private static func appleScriptEscape(_ value: String) -> String {
         value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     }
 }

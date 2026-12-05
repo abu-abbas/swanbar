@@ -31,7 +31,7 @@
 #
 # Exit codes: 0 installed; 1 failed, nothing changed or rolled back; 3 a VPN engine is
 # running and --allow-disconnect wasn't given; 4 Homebrew's strongSwan runs as a system
-# service and has to be stopped first.
+# service and has to be stopped first; 5 rollback incomplete, recovery backups kept.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
@@ -72,8 +72,10 @@ on_exit() {
   trap - EXIT
   if [ "$committing" -eq 1 ] && [ "$status" -ne 0 ]; then
     if ! rollback; then
-      echo "SwanBar install: rollback failed. Backups are in $stage" >&2
+      echo "SwanBar install: rollback failed. Recovery backups are in $stage/backup" >&2
+      echo "SwanBar install: keep the backups and share this output with support before retrying setup." >&2
       stage=""
+      status=5
     fi
   fi
   [ -n "$stage" ] && rm -rf "$stage"
@@ -93,6 +95,35 @@ trap 'exit 1' INT TERM HUP
 exe_of() { lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true; }
 
 job_pid() { launchctl print "system/$1" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | head -n 1 || true; }
+
+# launchctl reports 113 when a service is absent. Other errors leave its state unknown.
+job_registration() {
+  local job="$1" output status
+  if output="$(launchctl print "system/$job" 2>&1)"; then return 0; else status=$?; fi
+  if [ "$status" -eq 113 ]; then return 1; fi
+  echo "SwanBar install: could not inspect system/$job (launchctl exit $status): $output" >&2
+  return 2
+}
+
+unload_job() {
+  local job="$1" status
+  if job_registration "$job"; then
+    launchctl bootout "system/$job" || {
+      status=$?
+      echo "SwanBar install: could not unload system/$job (launchctl bootout exit $status)" >&2
+      return 1
+    }
+  else
+    [ "$?" -eq 1 ]
+    return
+  fi
+  if job_registration "$job"; then
+    echo "SwanBar install: system/$job is still registered after bootout" >&2
+    return 1
+  else
+    [ "$?" -eq 1 ]
+  fi
+}
 
 # charon/starter processes that aren't SwanBar's own engine: in practice the Homebrew
 # charon an older SwanBar started with `ipsec start`.
@@ -322,8 +353,7 @@ fi
 backup="$stage/backup"
 mkdir "$backup"
 prev_current="$(readlink "$root/engine/current" 2>/dev/null || true)"
-had_helper_job=0
-launchctl print "system/$helper_label" >/dev/null 2>&1 && had_helper_job=1
+previous_jobs=""
 resolver_mode=""
 if [ -d /etc/resolver ] && [ ! -L /etc/resolver ]; then
   resolver_mode="$(stat -f '%Su:%Sg %Lp' /etc/resolver)"
@@ -333,17 +363,59 @@ for plist in "$helper_label" "$charon_label"; do
   if [ -e "/Library/LaunchDaemons/$plist.plist" ]; then
     cp -p "/Library/LaunchDaemons/$plist.plist" "$backup/$plist.plist"
   fi
+  if job_registration "$plist"; then
+    [ -f "$backup/$plist.plist" ] || die "cannot back up the registered service system/$plist: its plist is missing"
+    previous_jobs="$previous_jobs $plist"
+  else
+    [ "$?" -eq 1 ] || die "cannot establish the previous state of system/$plist"
+  fi
 done
 if [ -e "$root/config/trusted-client" ]; then cp -p "$root/config/trusted-client" "$backup/trusted-client"; fi
 
-restore() { if [ -e "$1" ]; then mv -f "$1" "$2"; else rm -f "$2"; fi; }
+restore() {
+  local saved="$1" destination="$2" copy="$stage/restoring"
+  # Keep the original backup in place until recovery is verified, including launchd.
+  if [ -e "$saved" ] || [ -L "$saved" ]; then
+    if cp -pPR "$saved" "$copy" && mv -fh "$copy" "$destination"; then return 0; fi
+  else
+    if rm -f "$destination"; then return 0; fi
+  fi
+  echo "SwanBar install: could not restore $destination (backup path: $saved)" >&2
+  return 1
+}
+
+restore_job() {
+  local job="$1" plist="/Library/LaunchDaemons/$1.plist" status
+  case " $previous_jobs " in
+    *" $job "*)
+      if launchctl bootstrap system "$plist"; then
+        if job_registration "$job"; then return 0; fi
+        echo "SwanBar install: system/$job is not registered after restoring $plist" >&2
+      else
+        status=$?
+        echo "SwanBar install: rollback bootstrap failed for $plist (exit $status)" >&2
+      fi
+      ;;
+    *)
+      if job_registration "$job"; then
+        echo "SwanBar install: system/$job is registered but was absent before setup" >&2
+      else
+        [ "$?" -eq 1 ] && return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
 rollback() {
+  local failed=0
   say "rolling back to the previous install"
-  launchctl bootout "system/$charon_label" 2>/dev/null || true
-  launchctl bootout "system/$helper_label" 2>/dev/null || true
+  unload_job "$charon_label" || failed=1
+  unload_job "$helper_label" || failed=1
+  [ "$failed" -eq 0 ] || return 1
   if [ -d "$backup/engine" ]; then
     rm -rf "$engine_dest" || return 1
-    mv "$backup/engine" "$engine_dest" || return 1
+    restore "$backup/engine" "$engine_dest" || return 1
   elif [ ! -d "$engine" ]; then
     # A successful same-volume rename consumes the staged engine.
     rm -rf "$engine_dest" || return 1
@@ -359,7 +431,7 @@ rollback() {
   restore "$backup/trusted-client" "$root/config/trusted-client" || return 1
   if [ -e "$backup/previous.app" ] || [ -L "$backup/previous.app" ]; then
     rm -rf "$apps_dest" || return 1
-    mv "$backup/previous.app" "$apps_dest" || return 1
+    restore "$backup/previous.app" "$apps_dest" || return 1
   elif [ "$installed_app" -eq 1 ]; then
     rm -rf "$apps_dest" || return 1
   fi
@@ -367,10 +439,9 @@ rollback() {
     chown "${resolver_mode% *}" /etc/resolver || return 1
     chmod "${resolver_mode#* }" /etc/resolver || return 1
   fi
-  if [ "$had_helper_job" -eq 1 ] && [ -e "/Library/LaunchDaemons/$helper_label.plist" ]; then
-    launchctl bootstrap system "/Library/LaunchDaemons/$charon_label.plist" 2>/dev/null || true
-    launchctl bootstrap system "/Library/LaunchDaemons/$helper_label.plist" 2>/dev/null || true
-  fi
+  restore_job "$charon_label" || failed=1
+  restore_job "$helper_label" || failed=1
+  [ "$failed" -eq 0 ] || return 1
   # A Homebrew charon stopped above isn't restarted: that would mean running Homebrew's
   # code as root. An older SwanBar starts it again on its next connect.
   say "the previous install is back in place"
@@ -381,8 +452,8 @@ committing=1
 # 4a. Stop the running engines. SwanBar's: launchd stops charon, which removes its SAs,
 #     routes and credentials. Homebrew's: SIGTERM, so charon removes its own SAs,
 #     policies, routes and virtual IPs. Never SIGKILL, which would leave them behind.
-launchctl bootout "system/$charon_label" 2>/dev/null || true
-launchctl bootout "system/$helper_label" 2>/dev/null || true
+unload_job "$charon_label" || die "cannot unload system/$charon_label"
+unload_job "$helper_label" || die "cannot unload system/$helper_label"
 if [ -n "$old_pids" ]; then
   say "stopping the Homebrew strongSwan an older SwanBar started (pid $old_pids)"
   # starter restarts charon when charon exits on its own, so stop starter first.
