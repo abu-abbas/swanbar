@@ -38,6 +38,19 @@ pin="$(xcrun swift "$fixture/keygen.swift" "$fixture/key")"
 sed -E "s@private static let productionKeyBase64 = .*@private static let productionKeyBase64 = \"$pin\"@" \
   SwanBar/OTAReleaseTrust.swift > "$fixture/OTAReleaseTrust.swift"
 xcrun swiftc "${sources[@]}" "$fixture/OTAReleaseTrust.swift" -o "$fixture/test-signer"
+# The release preflight must reject all misconfiguration before artifact work.
+for invalid in '' 'not-base64!' 'AA=='; do
+  if SWANBAR_OTA_SIGNING_KEY="$invalid" "$fixture/test-signer" --check-key > "$fixture/preflight.log" 2>&1; then
+    echo "OTA preflight accepted an empty or malformed key" >&2
+    exit 1
+  fi
+done
+xcrun swift "$fixture/keygen.swift" "$fixture/other-key" >/dev/null
+if SWANBAR_OTA_SIGNING_KEY="$(cat "$fixture/other-key")" "$fixture/test-signer" --check-key > "$fixture/preflight.log" 2>&1; then
+  echo "OTA preflight accepted an unrelated signing key" >&2
+  exit 1
+fi
+SWANBAR_OTA_SIGNING_KEY="$(cat "$fixture/key")" "$fixture/test-signer" --check-key
 SWANBAR_OTA_SIGNING_KEY="$(cat "$fixture/key")" "$fixture/test-signer" \
   "$version" "$build" "$archive" "$fixture" "$fixture/notes.txt"
 test -s "$fixture/manifest.json"

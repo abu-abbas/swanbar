@@ -60,6 +60,17 @@ jobs:
             exit 1
           fi
 
+      - name: Compile OTA signer
+        run: |
+          mkdir -p build
+          xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift \
+            SwanBar/OTAReleaseTrust.swift tools/SignOTA.swift -o build/sign-ota
+
+      - name: Verify production OTA signing key
+        env:
+          SWANBAR_OTA_SIGNING_KEY: ${{ secrets.SWANBAR_OTA_SIGNING_KEY }}
+        run: build/sign-ota --check-key
+
       - name: Work out version and build number
         id: version
         env:
@@ -140,8 +151,6 @@ jobs:
           archive="build/release/SwanBar-$VERSION-ota.zip"
           codesign --verify --deep --strict "$app"
           python3 tools/pack-ota.py "$app" "$archive"
-          xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift \
-            SwanBar/OTAReleaseTrust.swift tools/SignOTA.swift -o build/sign-ota
           printf '%s\n' "SwanBar $VERSION (build $BUILD_NUMBER)" > build/ota-release-notes.txt
           build/sign-ota "$VERSION" "$BUILD_NUMBER" "$archive" build/release build/ota-release-notes.txt
           (cd build/release && shasum -a 256 "SwanBar-$VERSION-ota.zip" > "SwanBar-$VERSION-ota.zip.sha256")

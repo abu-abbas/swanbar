@@ -5,7 +5,12 @@ import Foundation
 struct SignOTA {
     static func main() {
         do {
-            try sign()
+            if Array(CommandLine.arguments.dropFirst()) == ["--check-key"] {
+                _ = try productionSigner()
+                print("OTA signing key matches the pinned production public key.")
+            } else {
+                try sign()
+            }
         } catch {
             FileHandle.standardError.write(Data("SwanBar OTA signing failed: \(type(of: error))\n".utf8))
             exit(1)
@@ -24,13 +29,7 @@ struct SignOTA {
         let filename = "SwanBar-\(version)-ota.zip"
         guard archive.lastPathComponent == filename else { throw Failure.invalidArguments }
 
-        let pin = try OTAReleaseTrust.productionKey()
-        guard let secret = ProcessInfo.processInfo.environment["SWANBAR_OTA_SIGNING_KEY"],
-              let raw = Data(base64Encoded: secret.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw Failure.signingConfiguration
-        }
-        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: raw)
-        guard key.publicKey.rawRepresentation == pin.rawRepresentation else { throw Failure.signingConfiguration }
+        let (key, pin) = try productionSigner()
 
         let file = try FileHandle(forReadingFrom: archive)
         defer { try? file.close() }
@@ -77,6 +76,18 @@ struct SignOTA {
         try OTAApplication.validate(at: app, release: release)
         try manifest.write(to: output.appendingPathComponent("manifest.json"), options: .withoutOverwriting)
         try signature.write(to: output.appendingPathComponent("manifest.sig"), options: .withoutOverwriting)
+    }
+
+    private static func productionSigner() throws -> (Curve25519.Signing.PrivateKey, Curve25519.Signing.PublicKey) {
+        let pin = try OTAReleaseTrust.productionKey()
+        guard let secret = ProcessInfo.processInfo.environment["SWANBAR_OTA_SIGNING_KEY"],
+              let raw = Data(base64Encoded: secret.trimmingCharacters(in: .whitespacesAndNewlines)),
+              raw.count == 32 else {
+            throw Failure.signingConfiguration
+        }
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: raw)
+        guard key.publicKey.rawRepresentation == pin.rawRepresentation else { throw Failure.signingConfiguration }
+        return (key, pin)
     }
 
     private enum Failure: Error { case invalidArguments, signingConfiguration }
