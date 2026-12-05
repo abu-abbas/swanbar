@@ -1,0 +1,24 @@
+//
+//  main.swift
+//  SwanBarHelper
+//
+//  Privileged helper, run by launchd as root on demand (MachServices). It offers the app a
+//  few narrow operations over XPC and only accepts connections from the one SwanBar.app
+//  build the installer trusted.
+//
+
+import Foundation
+import SwanBarCore
+
+if CommandLine.arguments.contains("--version") {
+    print(HelperService.version)
+    exit(0)
+}
+
+let listenerDelegate = HelperListenerDelegate()
+let listener = NSXPCListener(machServiceName: PrivilegedPaths.machServiceName)
+listener.delegate = listenerDelegate
+listener.resume()
+// Exits again if no app connects (e.g. launchd started it for a message that was refused).
+HelperService.shared.scheduleIdleExit()
+RunLoop.main.run()

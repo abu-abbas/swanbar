@@ -6,10 +6,10 @@
 import Foundation
 
 /// A profile value that can't be written safely into swanctl.conf.
-nonisolated enum SwanctlConfigError: Error, CustomStringConvertible, Equatable {
+public nonisolated enum SwanctlConfigError: Error, CustomStringConvertible, Equatable {
     case invalidField(field: String, reason: String)
 
-    var description: String {
+    public var description: String {
         switch self {
         case .invalidField(let field, let reason):
             return "\(field): \(reason)"
@@ -29,8 +29,8 @@ nonisolated enum SwanctlConfigError: Error, CustomStringConvertible, Equatable {
 ///   escaped; control characters are rejected.
 /// - The PSK and XAuth password are written Base64-encoded with strongSwan's `0s` prefix,
 ///   so any value round-trips exactly and nothing in it is ever parsed as config.
-nonisolated enum SwanctlConfigRenderer {
-    static func render(profile: VPNProfile, psk: String, xauthPassword: String) throws -> String {
+public nonisolated enum SwanctlConfigRenderer {
+    public static func render(profile: VPNProfile, psk: String, xauthPassword: String) throws -> String {
         let name = try token(profile.connectionName, field: "Connection name", extra: "_-")
         let gateway = try token(profile.gateway, field: "Remote Gateway", extra: ".:-")
         let username = try identity(profile.xauthUsername, field: "XAuth username")

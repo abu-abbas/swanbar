@@ -1,8 +1,7 @@
 name: CI
 
-# Runs on every pull request to main. Make "Build and test" a required status check on
-# main so a pull request can only be merged once it passes; main then only ever holds
-# commits that already passed, so CI doesn't run again after the merge.
+# Runs on every pull request to main. Make "Build and test" (and the engine and install
+# jobs) required status checks on main so a pull request can only be merged once they pass.
 on:
   pull_request:
     branches: [main]
@@ -15,17 +14,18 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# SwanBar targets macOS 27, so every job needs Xcode 27 (macOS 27 SDK). GitHub's `xcode-27`
+# image runs macOS 27 with Xcode 27 on Apple silicon. Homebrew on the runner is used only
+# to set up test conditions, never by the engine or the app.
 jobs:
   build-and-test:
     name: Build and test
-    # SwanBar targets macOS 27, so the build needs Xcode 27 (macOS 27 SDK). The macos-26
-    # image only has Xcode 26; GitHub's `xcode-27` image runs macOS 27 with Xcode 27.
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
-
       - name: Select newest Xcode
-        run: |
+        id: xcode
+        run: &select-xcode |
           xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
           echo "Using $xcode"
           sudo xcode-select -s "$xcode/Contents/Developer"
@@ -36,13 +36,250 @@ jobs:
             echo "::error::SwanBar needs the macOS 27 SDK (Xcode 27), but this runner only has $sdk."
             exit 1
           fi
-
+          fingerprint="$({
+            xcodebuild -version
+            xcrun --find clang
+            xcrun clang --version
+            xcrun --sdk macosx --show-sdk-build-version
+            printf '%s\n' "$sdk" "$(uname -m)"
+          } | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Run unit tests
         run: swift test
-
-      - name: Build app
+      - name: Check shell scripts
         run: |
-          xcodebuild -project SwanBar.xcodeproj -scheme SwanBar -configuration Release \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+          for script in Helper/install.sh Helper/uninstall.sh engine/*.sh tools/*.sh ci/*.sh; do
+            bash -n "$script"
+          done
+
+  engine:
+    name: Engine (build, dependency check, SBOM, CVE scan)
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select newest Xcode
+        id: xcode
+        run: *select-xcode
+      - name: Cache engine build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: build/engine
+          key: engine-v2-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('engine/**', 'tools/sbom.sh') }}
+      - name: Build strongSwan and OpenSSL from pinned sources
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: engine/build.sh build/engine
+      - name: Check the engine only links itself and the system
+        run: |
+          id="$(cat build/engine/engine-id)"
+          check="$(mktemp -d)"
+          tar -xzf build/engine/engine.tar.gz -C "$check"
+          engine/check-engine.sh "$check/$id" "/Library/SwanBar/engine/versions/$id"
+      - name: Scan the SBOM for known CVEs (NVD)
+        env:
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: |
+          status=0
+          python3 -I tools/cve_scan.py build/engine/sbom.cdx.json --allowlist engine/cve-allowlist || status=$?
+          case "$status" in
+            0) ;;
+            2) echo "::warning::NVD couldn't be reached; the daily CVE scan will check again." ;;
+            *) echo "::error::Known CVEs affect the pinned engine versions (see above)."; exit 1 ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: |
+            build/engine/engine.tar.gz
+            build/engine/engine.tar.gz.sha256
+            build/engine/engine-id
+            build/engine/required-plugins
+            build/engine/check-engine.sh
+            build/engine/sbom.cdx.json
+          retention-days: 7
+
+  vpn-gateway:
+    name: Build isolated VPN test gateway
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Alpine Linux kernel and initramfs artifact
+        run: |
+          mkdir -p build/vpn-gateway
+          docker run --rm \
+            --mount "type=bind,src=$PWD/ci,dst=/src,readonly" \
+            --mount "type=bind,src=$PWD/build/vpn-gateway,dst=/out" \
+            alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 \
+            sh /src/build-vpn-gateway.sh
+          (cd build/vpn-gateway && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vpn-gateway
+          path: build/vpn-gateway
+          if-no-files-found: error
+          compression-level: 0
+
+  sanitizers:
+    name: Engine under ASan/UBSan (IKEv1 negotiation)
+    needs: [engine, vpn-gateway]
+    runs-on: xcode-27
+    env:
+      SWANBAR_CI_DIRECT_LINK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select newest Xcode
+        id: xcode
+        run: *select-xcode
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: build/engine
+      - name: Restore sanitizer engine cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/engine-asan
+          key: engine-asan-v2-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('engine/**', 'tools/sbom.sh') }}
+      - name: Build the sanitizer variant
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: engine/build.sh --sanitize build/engine-asan
+      - name: Save built sanitizer engine before integration tests
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/engine-asan
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: vpn-gateway
+          path: build/vpn-gateway
+      - name: Install QEMU (CI only)
+        run: &install-qemu |
+          if ! command -v qemu-system-aarch64 >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install qemu
+          fi
+          qemu-system-aarch64 --version
+          accel_status=0
+          accel_help="$(qemu-system-aarch64 -accel help 2>&1)" || accel_status=$?
+          printf 'QEMU accelerator help (exit %s):\n%s\n' "$accel_status" "$accel_help"
+          if [ "$accel_status" -ne 0 ] || ! grep -Eq '^[[:space:]]*tcg([[:space:]]|$)' <<< "$accel_help"; then
+            echo "::error::QEMU ARM64 software acceleration (TCG) is unavailable"
+            exit 1
+          fi
+          netdev_status=0
+          netdev_help="$(qemu-system-aarch64 -netdev help 2>&1)" || netdev_status=$?
+          printf 'QEMU network help (exit %s):\n%s\n' "$netdev_status" "$netdev_help"
+          if [ "$netdev_status" -ne 0 ]; then
+            netdev_status=0
+            netdev_help="$(qemu-system-aarch64 -machine virt -netdev help 2>&1)" || netdev_status=$?
+            printf 'QEMU virt machine network help (exit %s):\n%s\n' "$netdev_status" "$netdev_help"
+          fi
+          if [ "$netdev_status" -ne 0 ]; then
+            echo "::error::Unable to query QEMU networking capabilities for the ARM64 virt machine"
+            exit 1
+          fi
+          if [ "${SWANBAR_CI_DIRECT_LINK:-0}" = 1 ]; then
+            if ! grep -Eq '^[[:space:]]*stream([[:space:]]|$)' <<< "$netdev_help"; then
+              echo "::error::QEMU Unix stream networking is unavailable"
+              exit 1
+            fi
+            exit 0
+          fi
+          socket_fallback=0
+          if grep -Eq '^[[:space:]]*socket([[:space:]]|$)' <<< "$netdev_help"; then socket_fallback=1; fi
+          echo "SWANBAR_VM_SOCKET_FALLBACK=$socket_fallback" >> "$GITHUB_ENV"
+          if grep -Eq '^[[:space:]]*vmnet-host([[:space:]]|$)' <<< "$netdev_help"; then
+            echo "SWANBAR_VM_BACKEND=vmnet-host" >> "$GITHUB_ENV"
+          elif [ "$socket_fallback" -eq 1 ]; then
+            echo "Built-in vmnet-host unavailable. The integration test will use socket_vmnet."
+            echo "SWANBAR_VM_BACKEND=socket_vmnet" >> "$GITHUB_ENV"
+          else
+            echo "::error::QEMU lacks vmnet-host and socket backends for isolated IPsec networking"
+            exit 1
+          fi
+      - name: Negotiate IKEv1 Aggressive + PSK + XAuth through the sanitized charon
+        timeout-minutes: 8
+        run: ci/sanitizer-test.sh build/vpn-gateway build/engine build/engine-asan
+
+  vpn-data-plane:
+    name: Production VPN data plane (macOS IPsec)
+    needs: [engine, vpn-gateway]
+    runs-on: xcode-27
+    env:
+      SWANBAR_CI_DIRECT_LINK: "1"
+    steps: &vpn-data-plane-steps
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: build/engine
+      - uses: actions/download-artifact@v4
+        with:
+          name: vpn-gateway
+          path: build/vpn-gateway
+      - name: Install QEMU (CI only)
+        run: *install-qemu
+      - name: Verify production CHILD_SAs, protected traffic, rekey and cleanup
+        timeout-minutes: 8
+        run: ci/sanitizer-test.sh build/vpn-gateway build/engine
+
+  vpn-gateway-rekey:
+    name: Diagnostic VPN data plane (gateway-initiated rekey)
+    needs: [engine, vpn-gateway]
+    runs-on: xcode-27
+    env:
+      SWANBAR_CI_DIRECT_LINK: "1"
+      SWANBAR_CI_REKEY_PEER: gateway
+    steps: *vpn-data-plane-steps
+
+  vpn-natt:
+    name: Diagnostic VPN data plane (UDP-encapsulated ESP)
+    needs: [engine, vpn-gateway]
+    runs-on: xcode-27
+    env:
+      SWANBAR_CI_DIRECT_LINK: "1"
+      SWANBAR_CI_ESP_TRANSPORT: natt
+    steps: *vpn-data-plane-steps
+
+  app:
+    name: App with helper and engine
+    needs: engine
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select newest Xcode
+        run: *select-xcode
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: build/engine
+      - name: Build, bundle and sign
+        run: tools/build-app.sh build/engine build/app
+      - name: Zip
+        run: ditto -c -k --keepParent build/app/SwanBar.app build/SwanBar.app.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: build/SwanBar.app.zip
+          retention-days: 7
+
+  install:
+    name: Install (${{ matrix.scenario }})
+    needs: app
+    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [clean, upgrade]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+          path: build
+      - name: Unzip
+        run: ditto -x -k build/SwanBar.app.zip build/app
+      - name: Install and check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/install-test.sh "${{ matrix.scenario }}" build/app/SwanBar.app
