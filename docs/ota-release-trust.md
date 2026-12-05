@@ -1,8 +1,7 @@
 # OTA signing and recovery
 
-The production verifier must pin a maintainer-reviewed Ed25519 public key. Until a
-public key has been provisioned in both verifiers and the release workflow refuses
-to publish with a missing or mismatched key, the release workflow is DMG-only.
+The production verifier must pin a maintainer-reviewed Ed25519 public key. The
+release preparation workflow fails closed with a missing or mismatched key and uploads artifacts for manual review.
 Build and test fixtures generate ephemeral keys and pass them directly to the
 verifier. Fixture keys are never production trust anchors.
 
@@ -30,7 +29,8 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(
 SWIFT
 ```
 
-Transfer only the public file for source review. Provision the private file
+Transfer only the public file for source review and pin its contents in
+`SwanBar/OTAReleaseTrust.swift`. Provision the private file
 through the authenticated GitHub CLI on a trusted system.
 
 ```bash
@@ -39,10 +39,12 @@ gh secret set SWANBAR_OTA_SIGNING_KEY --repo abu-abbas/swanbar < signing-key.b64
 
 Keep an encrypted offline recovery copy under maintainer control and remove the
 working private file after provisioning is verified. Never pass the secret in a
-command-line argument or print it. The future release signer must derive the
+command-line argument or print it. The release signer derives the
 public key from the secret and compare it to the committed production anchor
-before signing. The signing job must be restricted to manually authorized
-releases from protected main.
+before signing. The release workflow runs only by manual dispatch on main.
+Download the complete workflow artifact and verify the asset checksums before
+attaching its unchanged files to a manually created release for that exact tag.
+The workflow has read-only contents access and cannot tag or publish.
 
 ## Rotation, expiry and recovery
 
