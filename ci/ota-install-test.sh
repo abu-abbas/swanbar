@@ -155,7 +155,9 @@ xcrun swiftc "$work/fail.swift" -o "$faulty_helper"
 codesign --force --sign - --identifier "$label.helper" --options runtime "$faulty_helper"
 codesign --force --sign - --options runtime "$work/bad-helper/SwanBar.app"
 release "$work/bad-helper/SwanBar.app" 1.0.5 105 "$work/helper-request"
+stop_fixture_app
 if attempt "$work/helper-request" > "$work/failed-helper" 2>&1; then exit 1; fi
+cat "$work/failed-helper"
 grep -F "did not confirm successful startup and engine health" "$work/failed-helper"
 test "$(baseline)" = 101
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101

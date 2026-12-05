@@ -69,7 +69,9 @@ enum OTAReplacement {
                     }
                     do {
                         if try state.pending()?.id == id {
-                            try recover()
+                            // The authenticated startup may have won the race
+                            // with a timeout. Report the durable outcome.
+                            if try recover() { return }
                         } else {
                             finish(directory)
                         }
@@ -106,7 +108,8 @@ enum OTAReplacement {
         _ = try state.recordHealthy(pending)
     }
 
-    private static func recover() throws {
+    @discardableResult
+    private static func recover() throws -> Bool {
         // Acquire the engine lock before deciding whether a health check won
         // the race. Once recovering is durable, a late acknowledgement fails.
         let pending: OTAInstallState.Pending? = try withEngineLock {
@@ -117,7 +120,7 @@ enum OTAReplacement {
             }
             return try state.beginRecovery(current)
         }
-        guard let pending else { return }
+        guard let pending else { return false }
         let directory = workspace(pending.id)
         if pending.phase == .recovering {
             let saved = try Data(contentsOf: directory.appendingPathComponent("predecessor"))
@@ -137,6 +140,7 @@ enum OTAReplacement {
             }
         }
         finish(directory)
+        return pending.phase == .healthy
     }
 
     private static func baselineBytes(_ baseline: OTAPrivilegedStaging.Baseline) -> Data {
@@ -232,10 +236,23 @@ enum OTAReplacement {
     }
 
     private static func launch(user: uid_t, transaction: UUID) throws {
-        try ProcessRunner.runChecked("/bin/launchctl", [
+        let arguments = [
             "asuser", String(user), "/usr/bin/sudo", "-n", "-u", "#\(user)", "/usr/bin/open", "-n",
             PrivilegedPaths.installedApp, "--args", "--ota-startup=\(transaction.uuidString)"
-        ], timeout: 20, environment: EngineManager.environment)
+        ]
+        // LaunchServices can briefly retain the just-replaced bundle. Retry
+        // EBUSY only. Authorization and Gatekeeper errors still fail closed.
+        for attempt in 0...4 {
+            do {
+                try ProcessRunner.runChecked("/bin/launchctl", arguments, timeout: 20,
+                                             environment: EngineManager.environment)
+                return
+            } catch let failure as ProcessRunnerError {
+                guard attempt < 4, case .failed(_, _, let output) = failure,
+                      output.contains("NSPOSIXErrorDomain Code=16 ") else { throw failure }
+                Thread.sleep(forTimeInterval: Double(attempt + 1))
+            }
+        }
     }
 
     private static func input(_ name: String, from request: URL, owner: uid_t) throws -> FileHandle {
