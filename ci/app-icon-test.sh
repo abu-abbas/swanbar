@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+app="$(cd "${1:?pass built SwanBar.app}" && pwd)"
+python3 ci/check-icon-catalog.py
+scratch="$(mktemp -d)"
+mounted=false
+cleanup() {
+    if "$mounted"; then hdiutil detach "$scratch/mount" >/dev/null || return; fi
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+check_bundle() {
+    local bundle="$1" plist icon
+    plist="$bundle/Contents/Info.plist"
+    test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = io.github.abu-abbas.SwanBar
+    icon="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$plist")"
+    test "${icon%.icns}" = AppIcon
+    test -s "$bundle/Contents/Resources/AppIcon.icns"
+    codesign --verify --deep --strict "$bundle"
+}
+
+check_bundle "$app"
+mkdir "$scratch/staging" "$scratch/mount"
+ditto "$app" "$scratch/staging/SwanBar.app"
+hdiutil create -quiet -srcfolder "$scratch/staging" -fs HFS+ -format UDZO "$scratch/test.dmg"
+hdiutil attach -quiet -readonly -nobrowse -mountpoint "$scratch/mount" "$scratch/test.dmg"
+mounted=true
+check_bundle "$scratch/mount/SwanBar.app"
+cmp "$app/Contents/Resources/AppIcon.icns" "$scratch/mount/SwanBar.app/Contents/Resources/AppIcon.icns"

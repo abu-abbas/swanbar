@@ -1,56 +1,53 @@
-# Draws SwanBar's app icon: a white ring with a horizontal bolt (matching the menu bar's
-# connected/disconnected glyph) on a soft blue gradient.
-# Usage: python3 tools/make_app_icon.py out.png   (needs Pillow)
-# The sizes in SwanBar/Assets.xcassets/AppIcon.appiconset are resized from this 1024x1024 image.
-# The bolt is drawn here rather than taken from SF Symbols, which may not be used in app icons.
-import sys
-from PIL import Image, ImageDraw, ImageFilter
+"""Render the SwanBar reference mark into the macOS app icon catalog (Pillow)."""
+import json
+from pathlib import Path
 
-S = 2048  # supersampled canvas, downscaled at the end
-k = S / 1024
+from PIL import Image, ImageDraw
 
-# Rounded-square body on the macOS icon grid (824pt body on a 1024 canvas).
-inset, radius = 100 * k, 185 * k
-mask = Image.new("L", (S, S), 0)
-ImageDraw.Draw(mask).rounded_rectangle([inset, inset, S - inset, S - inset], radius=radius, fill=255)
+CATALOG = Path(__file__).resolve().parents[1] / "SwanBar/Assets.xcassets/AppIcon.appiconset"
+SCALE = 8
 
-# Soft blue diagonal gradient.
-top_left, bottom_right = (170, 214, 255), (86, 150, 238)
-gradient = Image.new("RGB", (S, S))
-px = gradient.load()
-for y in range(S):
-    for x in range(S):
-        t = (x + y) / (2 * (S - 1))
-        px[x, y] = tuple(int(top_left[i] + (bottom_right[i] - top_left[i]) * t) for i in range(3))
+# Coordinates traced from the supplied light and dark branding reference.
+def points(vertices):
+    return [((x + 12) * SCALE, (y + 30) * SCALE) for x, y in vertices]
 
-canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-shadow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-ImageDraw.Draw(shadow).rounded_rectangle([inset, inset + 12 * k, S - inset, S - inset + 12 * k], radius=radius, fill=(20, 40, 90, 80))
-canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(16 * k)))
-body = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-body.paste(gradient, (0, 0), mask)
-canvas.alpha_composite(body)
 
-# Glyph: ring plus a horizontal lightning bolt.
-glyph = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-g = ImageDraw.Draw(glyph)
-cx, cy = 512 * k, 512 * k
-ring_r, ring_w = 255 * k, 44 * k
-g.ellipse([cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r], outline=(255, 255, 255, 255), width=int(ring_w))
+def icon(background, foreground):
+    canvas = Image.new("RGBA", (128 * SCALE, 128 * SCALE))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle((100, 100, 924, 924), 184, fill=background)
+    draw.polygon(points([
+        (16, 40), (47, 40), (53, 41), (59, 45), (65, 53),
+        (57, 53), (53, 48), (49, 47), (28, 47), (36, 58), (40, 60),
+        (67, 60), (71, 58), (72, 54), (70, 50), (60, 36), (58, 31),
+        (58, 25), (61, 19), (66, 15), (72, 13), (78, 13), (84, 15),
+        (89, 19), (92, 26), (84, 26), (81, 22), (77, 21), (72, 21),
+        (68, 23), (66, 27), (66, 31), (77, 47), (80, 53), (80, 58),
+        (77, 63), (72, 67), (67, 68), (40, 68), (35, 67), (30, 64)
+    ]), fill=foreground)
+    draw.polygon(points([(80, 28), (92, 28), (98, 37), (91, 37)]), fill="#ff8500")
+    return canvas
 
-# A classic vertical bolt in a unit box, turned on its side.
-vertical = [(0.70, 0.0), (0.04, 0.60), (0.45, 0.60), (0.30, 1.0), (0.96, 0.40), (0.55, 0.40)]
-box_w, box_h = 300, 250
-bolt = []
-for vx, vy in vertical:
-    hx, hy = vy, 1 - vx  # rotate 90 degrees
-    bolt.append(((512 - box_w / 2 + hx * box_w) * k, (512 - box_h / 2 + hy * box_h) * k))
-g.polygon(bolt, fill=(255, 255, 255, 255))
 
-# Very soft shadow under the glyph so it lifts off the light background.
-glyph_shadow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-glyph_shadow.paste((30, 70, 150, 70), (0, int(8 * k)), glyph.getchannel("A"))
-canvas.alpha_composite(glyph_shadow.filter(ImageFilter.GaussianBlur(10 * k)))
-canvas.alpha_composite(glyph)
+def main():
+    images = []
+    for dark, background, foreground in [
+        (False, "#f7f5f3", "#151823"),
+        (True, "#252836", "#ffffff"),
+    ]:
+        canvas = icon(background, foreground)
+        for size in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                suffix = "@2x" if scale == 2 else ""
+                prefix = "dark_" if dark else ""
+                filename = f"{prefix}icon_{size}x{size}{suffix}.png"
+                canvas.resize((size * scale, size * scale), Image.Resampling.LANCZOS).save(CATALOG / filename)
+                entry = {"idiom": "mac", "scale": f"{scale}x", "size": f"{size}x{size}", "filename": filename}
+                if dark:
+                    entry["appearances"] = [{"appearance": "luminosity", "value": "dark"}]
+                images.append(entry)
+    (CATALOG / "Contents.json").write_text(json.dumps({"images": images, "info": {"author": "xcode", "version": 1}}, indent=2) + "\n")
 
-canvas.resize((1024, 1024), Image.LANCZOS).save(sys.argv[1])
+
+if __name__ == "__main__":
+    main()

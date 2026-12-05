@@ -11,6 +11,16 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/
 build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
 archive="$fixture/SwanBar-$version-ota.zip"
 python3 tools/pack-ota.py "$app" "$archive"
+python3 - "$app" "$archive" <<'PYTHON'
+from pathlib import Path
+import sys
+import zipfile
+
+app, archive = sys.argv[1:]
+icon = Path("Contents/Resources/AppIcon.icns")
+with zipfile.ZipFile(archive) as package:
+    assert package.read(f"SwanBar.app/{icon}") == (Path(app) / icon).read_bytes()
+PYTHON
 printf '%s\n' 'OTA CI signing fixture' > "$fixture/notes.txt"
 
 # Compile the production signer against the real, fail-closed trust source first.
