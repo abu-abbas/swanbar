@@ -115,4 +115,68 @@ test "$(baseline)" = 101
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 "$app_bin" --helper-self-test
 
-echo "OTA release verification, active engine exclusion, successful install and failed startup rollback passed."
+pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
+await_phase() {
+  for i in {1..200}; do
+    if [ "$(pending_phase)" = "$1" ]; then return; fi
+    sleep 0.25
+  done
+  echo "Timed out waiting for transaction phase $1" >&2
+  return 1
+}
+await_restoration() {
+  for i in {1..200}; do
+    if [ -z "$(pending_phase)" ] && [ "$(baseline)" = 101 ] && \
+       [ ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then return; fi
+    sleep 0.25
+  done
+  echo "Interrupted OTA was not restored" >&2
+  return 1
+}
+
+# Drive an actual replacement and kill the root coordinator while the app
+# has not acknowledged startup. Its independent launchd watchdog must restore.
+start_interruption() {
+  rm -f "$work/pid"
+  sudo /bin/bash -c 'echo "$$" > "$1"; exec "$2" --ota-install "$3"' _ \
+    "$work/pid" "$privileged" "$work/bad-request" > "$work/interrupted" 2>&1 &
+  launch_pid=$!
+  await_phase awaitingHealth
+  test "$(baseline)" = 102
+  coordinator_pid="$(cat "$work/pid")"
+}
+start_interruption
+sudo kill -KILL "$coordinator_pid"
+wait "$launch_pid" || true
+await_restoration
+echo "The independent watchdog restored an interrupted update."
+
+# Unload the watchdog while the coordinator is alive, then start a new
+# launchd instance from the persistent descriptor. This exercises the same
+# startup entry point used after boot. Inject a rollback bootstrap failure
+# and prove that a further retry can retain and then recover the same backup.
+start_interruption
+recovery_job="/Library/LaunchDaemons/$label.ota-recovery.plist"
+recovery_id="$(sudo plutil -extract pending.id raw -o - "$journal")"
+backup="/Library/SwanBar/updates/ota-$recovery_id/backup"
+charon_plist="$label.charon.plist"
+sudo launchctl bootout "system/$label.ota-recovery"
+sudo cp -p "$backup/$charon_plist" "$work/prior-charon.plist"
+printf 'bad plist fixture\n' | sudo tee "$backup/$charon_plist" >/dev/null
+sudo kill -KILL "$coordinator_pid"
+wait "$launch_pid" || true
+sudo launchctl bootstrap system "$recovery_job"
+await_phase recovering
+for i in {1..100}; do
+  if sudo launchctl print "system/$label.ota-recovery" | grep -Fq 'last exit code = 1'; then break; fi
+  sleep 0.25
+done
+sudo launchctl print "system/$label.ota-recovery" | grep -F 'last exit code = 1'
+test "$(pending_phase)" = recovering
+sudo test -d "$backup/previous.app"
+sudo cp -p "$work/prior-charon.plist" "$backup/$charon_plist"
+sudo launchctl bootout "system/$label.ota-recovery"
+sudo launchctl bootstrap system "$recovery_job"
+await_restoration
+"$app_bin" --helper-self-test
+echo "OTA launchd recovery kept backups on failure and completed on retry."
