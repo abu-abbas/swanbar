@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// The trusted caller supplies the installed build and the durable accepted-build floor.
@@ -16,8 +17,9 @@ public nonisolated struct OTARelease: Decodable, Sendable {
     public let expiresAt: Date
     public let releaseNotes: String
 
-    public enum VerificationError: Error {
-        case invalidSignature, invalidMetadata, staleRelease, incompatibleRelease, invalidArtifact
+    public enum VerificationError: Error, Equatable {
+        case invalidSignature, invalidMetadata, staleRelease, incompatibleRelease
+        case invalidArtifactSource, artifactSizeMismatch, artifactDigestMismatch, stagingFailed
     }
 
     public static func authenticate(
@@ -30,7 +32,9 @@ public nonisolated struct OTARelease: Decodable, Sendable {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let release = try decoder.decode(Self.self, from: payload)
+        guard let release = try? decoder.decode(Self.self, from: payload) else {
+            throw VerificationError.invalidMetadata
+        }
         let filename = "SwanBar-\(release.version)-ota.zip"
         guard release.schemaVersion == 1, parseVersion(release.version) != nil,
               let minimum = parseVersion(release.minimumMacOS),
@@ -52,19 +56,40 @@ public nonisolated struct OTARelease: Decodable, Sendable {
         return release
     }
 
-    /// Verify a file in the caller's private staging directory before extraction.
-    public func verifyArtifact(at url: URL) throws {
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        var digest = SHA256()
-        var size: UInt64 = 0
-        while let data = try file.read(upToCount: 1 << 20), !data.isEmpty {
-            size += UInt64(data.count)
-            guard size <= artifactSize else { throw VerificationError.invalidArtifact }
-            digest.update(data: data)
+    /// Pass an already-open download from the unprivileged side. Extract only from the
+    /// returned handle, which owns an anonymous snapshot of the authenticated bytes.
+    public func verifiedArtifact(copying source: FileHandle) throws -> FileHandle {
+        var sourceInfo = stat()
+        guard fstat(source.fileDescriptor, &sourceInfo) == 0,
+              sourceInfo.st_mode & S_IFMT == S_IFREG else {
+            throw VerificationError.invalidArtifactSource
         }
-        let hex = digest.finalize().map { String(format: "%02x", $0) }.joined()
-        guard size == artifactSize, hex == sha256 else { throw VerificationError.invalidArtifact }
+        try source.seek(toOffset: 0)
+
+        // /private/var/tmp is macOS's system-controlled sticky directory.
+        let name = "/private/var/tmp/swanbar-ota.\(UUID().uuidString)"
+        let descriptor = open(name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw VerificationError.stagingFailed }
+        let snapshot = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            guard unlink(name) == 0 else { throw VerificationError.stagingFailed }
+            var digest = SHA256()
+            var size: UInt64 = 0
+            while let data = try source.read(upToCount: 1 << 20), !data.isEmpty {
+                size += UInt64(data.count)
+                guard size <= artifactSize else { throw VerificationError.artifactSizeMismatch }
+                digest.update(data: data)
+                try snapshot.write(contentsOf: data)
+            }
+            guard size == artifactSize else { throw VerificationError.artifactSizeMismatch }
+            let hex = digest.finalize().map { String(format: "%02x", $0) }.joined()
+            guard hex == sha256 else { throw VerificationError.artifactDigestMismatch }
+            try snapshot.seek(toOffset: 0)
+            return snapshot
+        } catch {
+            try? snapshot.close()
+            throw error
+        }
     }
 
     private static func parseVersion(_ string: String) -> [Int]? {

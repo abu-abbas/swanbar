@@ -23,21 +23,41 @@ final class OTAReleaseTests: XCTestCase {
                                         osVersion: .init(majorVersion: major, minorVersion: 0, patchVersion: 0), now: now)
         }
         let release = try verify()
-        XCTAssertThrowsError(try verify(payload + Data(" ".utf8)))
-        XCTAssertThrowsError(try verify(key: Curve25519.Signing.PrivateKey().publicKey))
-        XCTAssertThrowsError(try verify(floor: 20))
-        XCTAssertThrowsError(try verify(floor: 21))
-        XCTAssertThrowsError(try verify(architecture: "x86_64"))
-        XCTAssertThrowsError(try verify(major: 26))
-        XCTAssertThrowsError(try verify(now: Date(timeIntervalSince1970: 2_000_000_000)))
+        assertFailure(.invalidSignature, try verify(payload + Data(" ".utf8)))
+        assertFailure(.invalidSignature, try verify(key: Curve25519.Signing.PrivateKey().publicKey))
+        assertFailure(.staleRelease, try verify(floor: 20))
+        assertFailure(.staleRelease, try verify(floor: 21))
+        assertFailure(.incompatibleRelease, try verify(architecture: "x86_64"))
+        assertFailure(.incompatibleRelease, try verify(major: 26))
+        assertFailure(.staleRelease, try verify(now: Date(timeIntervalSince1970: 2_000_000_000)))
 
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         try artifact.write(to: file)
-        XCTAssertNoThrow(try release.verifyArtifact(at: file))
-        try Data(repeating: 0, count: artifact.count).write(to: file)
-        XCTAssertThrowsError(try release.verifyArtifact(at: file))
-        try (artifact + Data([0])).write(to: file)
-        XCTAssertThrowsError(try release.verifyArtifact(at: file))
+        let source = try FileHandle(forReadingFrom: file)
+        defer { try? source.close() }
+        let snapshot = try release.verifiedArtifact(copying: source)
+        defer { try? snapshot.close() }
+        // Change the original inode, then replace the pathname with another inode.
+        let changed = Data(repeating: 0, count: artifact.count)
+        try changed.write(to: file)
+        assertFailure(.artifactDigestMismatch, try release.verifiedArtifact(copying: source))
+        try (artifact + Data([0])).write(to: file, options: .atomic)
+        XCTAssertEqual(try snapshot.readToEnd(), artifact)
+
+        let substitute = try FileHandle(forReadingFrom: file)
+        defer { try? substitute.close() }
+        assertFailure(.artifactSizeMismatch, try release.verifiedArtifact(copying: substitute))
+        let pipe = Pipe()
+        assertFailure(.invalidArtifactSource, try release.verifiedArtifact(copying: pipe.fileHandleForReading))
+    }
+
+    private func assertFailure<T>(
+        _ expected: OTARelease.VerificationError, _ operation: @autoclosure () throws -> T,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try operation(), file: file, line: line) { error in
+            XCTAssertEqual(error as? OTARelease.VerificationError, expected, file: file, line: line)
+        }
     }
 }
