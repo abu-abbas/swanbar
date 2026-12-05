@@ -299,6 +299,7 @@ enum OTAReplacement {
                     throw HelperFailure("Could not retire obsolete engine \(old.lastPathComponent).")
                 }
             }
+            sync()
         }
     }
 

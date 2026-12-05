@@ -343,6 +343,11 @@ test_recovery() {
   cleanup_dir="/Library/SwanBar/updates/ota-$cleanup_id"
   sudo install -d -m 700 "$cleanup_dir"
   sudo touch "$cleanup_dir/retained-backup"
+  # Simulate interruption after a previous rename, with another obsolete
+  # version still in the live versions directory.
+  sudo install -d -m 700 "$cleanup_dir/retired-engines/previously-retired"
+  sudo install -d -m 755 "$engine_root/versions/$alternate_id"
+  sudo touch "$engine_root/versions/$alternate_id/still-obsolete"
   sudo /bin/bash -c '
     /usr/libexec/PlistBuddy -c "Add :pending dict" "$1"
     /usr/libexec/PlistBuddy -c "Add :pending:id string $2" "$1"
@@ -356,7 +361,7 @@ test_recovery() {
   assert_restored_engine
   sudo test ! -e "$cleanup_dir"
   sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
-  echo "The normal helper resumed committed cleanup after confirmed deregistration."
+  echo "The normal helper resumed committed engine pruning after confirmed deregistration."
 }
 
 case "$scenario" in
