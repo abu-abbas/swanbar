@@ -15,6 +15,11 @@ struct MenuBarView: View {
             if viewModel.engineNeedsSetup {
                 engineSetupPrompt
             }
+            if viewModel.engineInstallErrorDetails != nil {
+                Button("Setup Error Details…") {
+                    viewModel.showEngineInstallError()
+                }
+            }
             TrafficGraphView(samples: viewModel.trafficHistory)
                 .frame(height: 80)
             trafficStats

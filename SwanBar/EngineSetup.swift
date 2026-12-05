@@ -27,8 +27,9 @@ nonisolated enum EngineSetup {
 
     enum InstallError: Error, CustomStringConvertible {
         case cancelled
-        case engineRunning
-        case homebrewService
+        case engineRunning(String)
+        case homebrewService(String)
+        case rollbackFailed(String)
         case failed(String)
 
         var description: String {
@@ -40,8 +41,20 @@ nonisolated enum EngineSetup {
             case .homebrewService:
                 return "Homebrew's strongSwan runs as a system service. Stop it in Terminal with "
                     + "\"sudo brew services stop strongswan\", then set up again. Homebrew's strongSwan stays installed."
-            case .failed(let message):
-                return message
+            case .rollbackFailed:
+                return "Setup failed and SwanBar couldn’t fully restore the previous installation. Recovery backups were kept."
+            case .failed:
+                return "SwanBar couldn’t set up the VPN engine."
+            }
+        }
+
+        var details: String? {
+            switch self {
+            case .cancelled:
+                return nil
+            case .engineRunning(let output), .homebrewService(let output),
+                 .rollbackFailed(let output), .failed(let output):
+                return output
             }
         }
     }
@@ -96,22 +109,18 @@ nonisolated enum EngineSetup {
 
     /// Runs the installer as root under one admin prompt. Long-running; call off the main actor.
     static func install(allowDisconnect: Bool) throws -> String {
-        guard let resources = installResources else {
+        guard installResources != nil else {
             throw InstallError.failed("This build of SwanBar doesn't include the VPN engine.")
         }
-        let bundle = Bundle.main.bundlePath
-        let installer = resources.appendingPathComponent("install.sh").path
-        let relative = String(installer.dropFirst(bundle.count))
-        // The app is copied into a folder only root can open, its signature is checked
-        // there, and the installer runs from that copy.
-        let command = """
-        set -e; t=$(/usr/bin/mktemp -d /private/var/tmp/swanbar-install.XXXXXX); \
-        trap '/bin/rm -rf "$t"' EXIT; \
-        /usr/bin/ditto \(shellQuote(bundle)) "$t/SwanBar.app"; \
-        /usr/sbin/chown -R root:wheel "$t/SwanBar.app"; \
-        /usr/bin/codesign --verify --strict "$t/SwanBar.app"; \
-        /bin/bash "$t/SwanBar.app"\(shellQuote(relative)) \(allowDisconnect ? "--allow-disconnect " : "")"$t/SwanBar.app" 2>&1
-        """
+        guard let expectedCDHash = ownCDHash() else {
+            throw InstallError.failed("Couldn’t read the running app’s code signature.")
+        }
+        let command = InstallCommand.make(
+            bundlePath: Bundle.main.bundlePath,
+            expectedCDHash: expectedCDHash,
+            allowDisconnect: allowDisconnect,
+            isTranslocated: Bundle.main.bundleURL.pathComponents.contains("AppTranslocation")
+        )
         let script = "do shell script \"\(appleScriptEscape(command))\" with administrator privileges "
             + "with prompt \"SwanBar needs to install its VPN engine.\""
         let result = try ProcessRunner.run("/usr/bin/osascript", ["-e", script], timeout: 900)
@@ -120,11 +129,15 @@ nonisolated enum EngineSetup {
             LegacyStrongSwan().removeLeftoverConnectionConfigs()
             return result.stdout
         }
-        let output = result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let output = result.combinedOutput
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if output.hasSuffix("(-128)") { throw InstallError.cancelled }
-        if output.hasSuffix("(3)") { throw InstallError.engineRunning }
-        if output.hasSuffix("(4)") { throw InstallError.homebrewService }
-        throw InstallError.failed("Setting up the VPN engine failed: \(output)")
+        if output.hasSuffix("(3)") { throw InstallError.engineRunning(output) }
+        if output.hasSuffix("(4)") { throw InstallError.homebrewService(output) }
+        if output.hasSuffix("(5)") { throw InstallError.rollbackFailed(output) }
+        throw InstallError.failed(output.isEmpty ? "The installer exited with status \(result.exitCode)." : output)
     }
 
     // MARK: - Helpers
@@ -156,11 +169,7 @@ nonisolated enum EngineSetup {
         return result.stdout.range(of: #"(?m)^\s*pid = \d+$"#, options: .regularExpression) != nil
     }
 
-    static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    static func appleScriptEscape(_ value: String) -> String {
+    private static func appleScriptEscape(_ value: String) -> String {
         value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     }
 }
