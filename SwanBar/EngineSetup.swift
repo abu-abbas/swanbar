@@ -27,8 +27,8 @@ nonisolated enum EngineSetup {
 
     enum InstallError: Error, CustomStringConvertible {
         case cancelled
-        case engineRunning
-        case homebrewService
+        case engineRunning(String)
+        case homebrewService(String)
         case failed(String)
 
         var description: String {
@@ -40,8 +40,17 @@ nonisolated enum EngineSetup {
             case .homebrewService:
                 return "Homebrew's strongSwan runs as a system service. Stop it in Terminal with "
                     + "\"sudo brew services stop strongswan\", then set up again. Homebrew's strongSwan stays installed."
-            case .failed(let message):
-                return message
+            case .failed:
+                return "SwanBar couldn’t set up the VPN engine."
+            }
+        }
+
+        var details: String? {
+            switch self {
+            case .cancelled:
+                return nil
+            case .engineRunning(let output), .homebrewService(let output), .failed(let output):
+                return output
             }
         }
     }
@@ -96,21 +105,31 @@ nonisolated enum EngineSetup {
 
     /// Runs the installer as root under one admin prompt. Long-running; call off the main actor.
     static func install(allowDisconnect: Bool) throws -> String {
-        guard let resources = installResources else {
+        guard installResources != nil else {
             throw InstallError.failed("This build of SwanBar doesn't include the VPN engine.")
         }
+        guard let expectedCDHash = ownCDHash() else {
+            throw InstallError.failed("Couldn’t read the running app’s code signature.")
+        }
         let bundle = Bundle.main.bundlePath
-        let installer = resources.appendingPathComponent("install.sh").path
-        let relative = String(installer.dropFirst(bundle.count))
+        let translocationNote = Bundle.main.bundleURL.pathComponents.contains("AppTranslocation")
+            ? "printf '%s\\n' 'SwanBar is running from App Translocation. Setup will use a private copy of the running app.'; "
+            : ""
         // The app is copied into a folder only root can open, its signature is checked
         // there, and the installer runs from that copy.
         let command = """
-        set -e; t=$(/usr/bin/mktemp -d /private/var/tmp/swanbar-install.XXXXXX); \
+        set -e; export LC_ALL=C; t=$(/usr/bin/mktemp -d /private/var/tmp/swanbar-install.XXXXXX); \
         trap '/bin/rm -rf "$t"' EXIT; \
+        \(translocationNote)\
         /usr/bin/ditto \(shellQuote(bundle)) "$t/SwanBar.app"; \
-        /usr/sbin/chown -R root:wheel "$t/SwanBar.app"; \
-        /usr/bin/codesign --verify --strict "$t/SwanBar.app"; \
-        /bin/bash "$t/SwanBar.app"\(shellQuote(relative)) \(allowDisconnect ? "--allow-disconnect " : "")"$t/SwanBar.app" 2>&1
+        /usr/sbin/chown -RP root:wheel "$t/SwanBar.app"; \
+        /usr/bin/codesign --verify --deep --strict "$t/SwanBar.app"; \
+        signature=$(/usr/bin/codesign -dvvv "$t/SwanBar.app" 2>&1); \
+        cdhash=$(printf '%s\\n' "$signature" | /usr/bin/sed -n 's/^CDHash=//p'); \
+        if [ "$cdhash" != \(shellQuote(expectedCDHash)) ]; then \
+            printf '%s\\n' 'The staged app does not match the running app’s code signature.' >&2; exit 1; \
+        fi; \
+        /bin/bash "$t/SwanBar.app/Contents/Resources/Install/install.sh" \(allowDisconnect ? "--allow-disconnect " : "")"$t/SwanBar.app" 2>&1
         """
         let script = "do shell script \"\(appleScriptEscape(command))\" with administrator privileges "
             + "with prompt \"SwanBar needs to install its VPN engine.\""
@@ -120,11 +139,14 @@ nonisolated enum EngineSetup {
             LegacyStrongSwan().removeLeftoverConnectionConfigs()
             return result.stdout
         }
-        let output = result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let output = result.combinedOutput
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if output.hasSuffix("(-128)") { throw InstallError.cancelled }
-        if output.hasSuffix("(3)") { throw InstallError.engineRunning }
-        if output.hasSuffix("(4)") { throw InstallError.homebrewService }
-        throw InstallError.failed("Setting up the VPN engine failed: \(output)")
+        if output.hasSuffix("(3)") { throw InstallError.engineRunning(output) }
+        if output.hasSuffix("(4)") { throw InstallError.homebrewService(output) }
+        throw InstallError.failed(output.isEmpty ? "The installer exited with status \(result.exitCode)." : output)
     }
 
     // MARK: - Helpers

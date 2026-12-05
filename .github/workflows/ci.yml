@@ -270,7 +270,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [clean, upgrade]
+        scenario: [clean, upgrade, quarantine]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

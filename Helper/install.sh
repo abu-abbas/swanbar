@@ -162,6 +162,28 @@ ensure_directory() {
   check_directory "$dir" "$mode"
 }
 
+# The caller has already normalized this private staging copy. Exclude hard
+# links so a change to file metadata cannot affect an inode outside staging.
+check_staged_permissions() {
+  local path="$1" bad listing
+  bad="$(find -P "$path" \( ! -user root -o ! -group wheel \
+    -o \( ! -type l \( -perm -g+w -o -perm -o+w -o -perm -u+s -o -perm -g+s \) \) \
+    -o \( -type f -links +1 \) \) -print -quit)" || die "could not inspect $path"
+  [ -z "$bad" ] || die "unsafe staged ownership, permissions, or hard link at $bad"
+  listing="$(ls -leRA "$path")" || die "could not inspect ACLs on $path"
+  if grep -Eq '^[[:space:]]+[0-9]+: ' <<< "$listing"; then die "unexpected ACL under $path"; fi
+}
+
+# Only called on validated entries below the root-only staging directory.
+# Work on the symlink itself when present and preserve all other attributes.
+clear_staged_quarantine() {
+  local path="$1" attrs
+  attrs="$(xattr -s "$path")" || die "could not read extended attributes on $path"
+  if grep -Fxq com.apple.quarantine <<< "$attrs"; then
+    xattr -ds com.apple.quarantine "$path" || die "could not clear quarantine on $path"
+  fi
+}
+
 check_directory / system
 check_directory /Library system
 check_directory /Library/LaunchDaemons system
@@ -171,19 +193,26 @@ fi
 for dir in "$root" "$root/engine" "$root/engine/versions" "$root/config"; do ensure_directory "$dir" 755; done
 for dir in "$root/state" "$root/updates"; do ensure_directory "$dir" 700; done
 stage="$(mktemp -d "$root/updates/install.XXXXXX")"
+check_directory "$stage" 700
 
 # --- 2. Check the new app and engine in staging (changes nothing) ----------------------
 
 ditto "$src" "$stage/SwanBar.app"
 app="$stage/SwanBar.app"
-chown -R root:wheel "$app"
-chmod -R go-w "$app"
-chmod -RN "$app" 2>/dev/null || true
+chown -RP root:wheel "$app"
+chmod -RP go-w "$app"
+chmod -RN "$app"
+check_staged_permissions "$app"
+
+for dir in "$app/Contents" "$app/Contents/Resources" "$app/Contents/Resources/Install" \
+           "$app/Contents/Library" "$app/Contents/Library/LaunchServices"; do
+  check_directory "$dir" system
+done
 
 plist_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist"; }
 [ "$(plist_value CFBundleIdentifier)" = "$label" ] || die "wrong bundle identifier"
 
-codesign --verify --strict "$app" || die "the app's code signature is broken"
+codesign --verify --deep --strict "$app" || die "the app's code signature is broken"
 sig="$(codesign -dvvv "$app" 2>&1)"
 cdhash="$(printf '%s\n' "$sig" | sed -n 's/^CDHash=//p' | head -n 1)"
 [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]] || die "couldn't read the app's cdhash"
@@ -193,16 +222,43 @@ printf '%s\n' "$sig" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtim
 
 res="$app/Contents/Resources/Install"
 helper_bin="$app/Contents/Library/LaunchServices/$helper_label"
-[ -f "$helper_bin" ] || die "the helper is missing from the app"
+[ -f "$helper_bin" ] && [ ! -L "$helper_bin" ] || die "the helper is missing from the app"
 codesign --verify --strict "$helper_bin" || die "the helper's code signature is broken"
+helper_sig="$(codesign -dvvv "$helper_bin" 2>&1)"
+grep -Fxq "Identifier=$helper_label" <<< "$helper_sig" || die "wrong helper signing identifier"
+grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<< "$helper_sig" \
+  || die "the helper isn't built with the hardened runtime"
 for file in engine.tar.gz engine.tar.gz.sha256 engine-id required-plugins check-engine.sh \
             "$helper_label.plist" "$charon_label.plist"; do
   [ -f "$res/$file" ] && [ ! -L "$res/$file" ] || die "$file is missing from the app"
 done
 
-(cd "$res" && shasum -a 256 -c engine.tar.gz.sha256 >/dev/null) || die "engine archive checksum mismatch"
+staged_jobs="$stage/jobs"
+mkdir -m 700 "$staged_jobs"
+install -o root -g wheel -m 755 "$helper_bin" "$staged_jobs/$helper_label"
+cmp -s "$helper_bin" "$staged_jobs/$helper_label" || die "staged helper differs from signed payload"
+for job in "$helper_label" "$charon_label"; do
+  install -o root -g wheel -m 644 "$res/$job.plist" "$staged_jobs/$job.plist"
+  cmp -s "$res/$job.plist" "$staged_jobs/$job.plist" || die "staged plist differs from signed payload: $job"
+  plutil -lint "$staged_jobs/$job.plist" >/dev/null || die "invalid launchd plist: $job"
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$staged_jobs/$job.plist")" = "$job" ] || die "wrong launchd label: $job"
+done
+[ "$(/usr/libexec/PlistBuddy -c 'Print :Program' "$staged_jobs/$helper_label.plist")" = "$helper_dest" ] \
+  || die "wrong launchd helper path"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$staged_jobs/$charon_label.plist")" = "$root/engine/current/libexec/ipsec/charon" ] \
+  || die "wrong launchd charon path"
+if /usr/libexec/PlistBuddy -c 'Print :Program' "$staged_jobs/$charon_label.plist" >/dev/null 2>&1; then
+  die "unexpected launchd charon program override"
+fi
+check_staged_permissions "$staged_jobs"
+
+expected_checksum="$(awk 'NR == 1 && NF == 2 && $2 == "engine.tar.gz" { print $1 }' "$res/engine.tar.gz.sha256")"
+[[ "$expected_checksum" =~ ^[0-9a-f]{64}$ ]] || die "invalid engine archive checksum"
+actual_checksum="$(shasum -a 256 "$res/engine.tar.gz" | awk '{ print $1 }')"
+[ "$actual_checksum" = "$expected_checksum" ] || die "engine archive checksum mismatch"
 engine_id="$(cat "$res/engine-id")"
-[[ "$engine_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad engine id"
+[[ "$engine_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad engine id"
+tar -tzf "$res/engine.tar.gz" > "$stage/engine-entries" || die "could not read engine archive"
 while IFS= read -r entry; do
   case "$entry" in
     "$engine_id"|"$engine_id"/*) ;;
@@ -211,12 +267,12 @@ while IFS= read -r entry; do
   case "/$entry/" in
     */../*) die "engine archive has a .. path: $entry" ;;
   esac
-done < <(tar -tzf "$res/engine.tar.gz")
+done < "$stage/engine-entries"
 
 mkdir "$stage/engine"
 tar -xzf "$res/engine.tar.gz" -C "$stage/engine" --no-same-owner --no-same-permissions
 engine="$stage/engine/$engine_id"
-[ -d "$engine" ] || die "engine archive is empty"
+[ -d "$engine" ] && [ ! -L "$engine" ] || die "engine archive is empty or invalid"
 # Symlinks may only point inside the engine (libtool's libfoo.dylib -> libfoo.0.dylib).
 while IFS= read -r -d '' link; do
   target="$(readlink "$link")"
@@ -224,13 +280,21 @@ while IFS= read -r -d '' link; do
     /*|..|../*|*/..|*/../*) die "engine symlink points outside the engine: $link -> $target" ;;
   esac
 done < <(find "$engine" -type l -print0)
-find "$engine" ! -type f ! -type d ! -type l -print -quit | grep -q . && die "engine has special files"
-chown -R root:wheel "$engine"
-chmod -R go-w,u-s,g-s "$engine"
-chmod -RN "$engine" 2>/dev/null || true
+special="$(find -P "$engine" ! -type f ! -type d ! -type l -print -quit)" || die "could not inspect the engine"
+[ -z "$special" ] || die "engine has special files"
+chown -RP root:wheel "$engine"
+chmod -RP go-w,u-s,g-s "$engine"
+chmod -RN "$engine"
+check_staged_permissions "$engine"
 /bin/bash "$res/check-engine.sh" "$engine" "$root/engine/versions/$engine_id" >/dev/null \
   || die "the engine depends on files outside its own directory"
 required_plugins="$(tr -s '[:space:]' ' ' < "$res/required-plugins")"
+
+# The downloaded app, including its bundled copies, retains quarantine. Only
+# the validated private copies that launchd or the engine will use are changed.
+for file in "$staged_jobs/"*; do clear_staged_quarantine "$file"; done
+find -P "$engine" -print0 > "$stage/engine-paths" || die "could not enumerate the engine"
+while IFS= read -r -d '' file; do clear_staged_quarantine "$file"; done < "$stage/engine-paths"
 
 # --- 3. Look for conflicts (changes nothing) -------------------------------------------
 
@@ -369,12 +433,10 @@ mv "$engine" "$engine_dest"
 ln -s "versions/$engine_id" "$root/engine/current.new"
 mv -fh "$root/engine/current.new" "$root/engine/current"
 
-mkdir -p /Library/PrivilegedHelperTools
-install -o root -g wheel -m 755 "$helper_bin" "$helper_dest.new"
-mv -f "$helper_dest.new" "$helper_dest"
+ensure_directory /Library/PrivilegedHelperTools system
+mv -fh "$staged_jobs/$helper_label" "$helper_dest"
 for plist in "$helper_label" "$charon_label"; do
-  install -o root -g wheel -m 644 "$res/$plist.plist" "/Library/LaunchDaemons/$plist.plist.new"
-  mv -f "/Library/LaunchDaemons/$plist.plist.new" "/Library/LaunchDaemons/$plist.plist"
+  mv -fh "$staged_jobs/$plist.plist" "/Library/LaunchDaemons/$plist.plist"
 done
 
 # Replaces whatever is at /Applications/SwanBar.app (often the same app, user-owned,
@@ -391,12 +453,15 @@ chmod 644 "$root/config/trusted-client.new"
 mv -f "$root/config/trusted-client.new" "$root/config/trusted-client"
 chmod -RN "$root" 2>/dev/null || true
 
-launchctl bootstrap system "/Library/LaunchDaemons/$charon_label.plist"
-launchctl bootstrap system "/Library/LaunchDaemons/$helper_label.plist"
+check_permissions || die "the installed files have the wrong owner or permissions"
+for job in "$charon_label" "$helper_label"; do
+  plist="/Library/LaunchDaemons/$job.plist"
+  if launchctl bootstrap system "$plist"; then continue; else bootstrap_status=$?; fi
+  die "launchctl bootstrap failed for $plist (exit $bootstrap_status)"
+done
 
 # --- 5. Health check: anything failing here rolls back ---------------------------------
 
-check_permissions || die "the installed files have the wrong owner or permissions"
 launchctl print "system/$helper_label" >/dev/null || die "the helper didn't load"
 launchctl kickstart "system/$charon_label" || die "charon didn't start"
 swanctl="$root/engine/current/sbin/swanctl"

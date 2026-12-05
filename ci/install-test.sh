@@ -4,10 +4,11 @@
 #   ci/install-test.sh clean   <SwanBar.app>   on a Mac with Homebrew hidden away
 #   ci/install-test.sh upgrade <SwanBar.app>   over the state an older SwanBar left with
 #                                              Homebrew's strongSwan
+#   ci/install-test.sh quarantine <SwanBar.app> from a quarantined bundle and release DMG
 #
 # CI only: it changes /Library, /Applications, /etc/resolver and (clean) moves /opt/homebrew.
 set -euo pipefail
-mode="${1:?usage: install-test.sh clean|upgrade <SwanBar.app>}"
+mode="${1:?usage: install-test.sh clean|upgrade|quarantine <SwanBar.app>}"
 app_src="$(cd "${2:?usage: install-test.sh clean|upgrade <SwanBar.app>}" && pwd)"
 label=io.github.abu-abbas.SwanBar
 root=/Library/SwanBar
@@ -27,10 +28,23 @@ install_app() { # [--allow-disconnect]
   t="$(sudo mktemp -d /private/var/tmp/swanbar-install.XXXXXX)" || return 1
   sudo ditto "$app_src" "$t/SwanBar.app" || return 1
   sudo chown -R root:wheel "$t/SwanBar.app" || return 1
-  sudo codesign --verify --strict "$t/SwanBar.app" || return 1
+  sudo codesign --verify --deep --strict "$t/SwanBar.app" || return 1
   sudo /bin/bash "$t/SwanBar.app/Contents/Resources/Install/install.sh" "$@" "$t/SwanBar.app" || status=$?
   sudo rm -rf "$t"
   return "$status"
+}
+
+has_quarantine() { xattr -ps com.apple.quarantine "$1" >/dev/null 2>&1; }
+
+privileged_quarantine_clear() {
+  local path attrs
+  for path in "/Library/PrivilegedHelperTools/$label.helper" \
+              "/Library/LaunchDaemons/$label.helper.plist" "/Library/LaunchDaemons/$label.charon.plist"; do
+    attrs="$(sudo xattr -s "$path")" || return 1
+    if grep -Fxq com.apple.quarantine <<< "$attrs"; then return 1; fi
+  done
+  attrs="$(sudo xattr -rs "$root/engine/versions")" || return 1
+  ! grep -Eq '(^|: )com\.apple\.quarantine$' <<< "$attrs"
 }
 
 verify_installed() {
@@ -39,6 +53,7 @@ verify_installed() {
   check "engine $id is current" test "$(readlink "$root/engine/current")" = "versions/$id"
   check "helper job loaded" sudo launchctl print "system/$label.helper"
   check "charon job loaded" sudo launchctl print "system/$label.charon"
+  check "privileged copies and engine dependencies have no quarantine" privileged_quarantine_clear
   local wrong
   # state/ is checked as root-only below; the VICI socket in it is group-writable.
   wrong="$(sudo find "$root" "/Library/PrivilegedHelperTools/$label.helper" "/Library/LaunchDaemons/$label.helper.plist" \
@@ -91,6 +106,91 @@ clean)
   check "install" install_app
   verify_installed
   check "installing the same app again is a no-op that succeeds" install_app
+  verify_installed
+  verify_idle_exit
+  verify_uninstall
+  ;;
+
+quarantine)
+  fixture="$(mktemp -d /private/tmp/swanbar-quarantine.XXXXXX)"
+  mount="$fixture/mounted"
+  mounted=0
+  cleanup_fixture() {
+    if [ "$mounted" -eq 1 ]; then hdiutil detach "$mount" >/dev/null || return 1; fi
+    rm -rf "$fixture"
+  }
+  trap cleanup_fixture EXIT
+  bundle="$fixture/SwanBar.app"
+  ditto "$app_src" "$bundle"
+  res="$bundle/Contents/Resources/Install"
+  id="$(cat "$res/engine-id")"
+  quarantine='0083;00000000;SwanBar CI;'
+
+  # Put attributes inside the signed archive as well as on the outer bundle.
+  mkdir "$fixture/engine" "$fixture/archive-check"
+  tar -xzf "$res/engine.tar.gz" -C "$fixture/engine"
+  charon="$id/libexec/ipsec/charon"
+  dylib="$(cd "$fixture/engine" && find "$id" -name '*.dylib' -type f -print -quit)"
+  [ -n "$dylib" ]
+  for path in "$charon" "$dylib"; do
+    xattr -w com.apple.quarantine "$quarantine" "$fixture/engine/$path"
+  done
+  xattr -w io.github.abu-abbas.SwanBar.ci "preserve this attribute" "$fixture/engine/$dylib"
+  tar -C "$fixture/engine" -czf "$res/engine.tar.gz" "$id"
+  (cd "$res" && shasum -a 256 engine.tar.gz > engine.tar.gz.sha256)
+  tar -xzf "$res/engine.tar.gz" -C "$fixture/archive-check"
+  has_quarantine "$fixture/archive-check/$charon"
+  has_quarantine "$fixture/archive-check/$dylib"
+  codesign --force --sign - --options runtime --timestamp=none "$bundle"
+  for path in "$bundle" "$res/engine.tar.gz" "$res/$label.charon.plist" "$res/$label.helper.plist" \
+              "$bundle/Contents/Library/LaunchServices/$label.helper"; do
+    xattr -w com.apple.quarantine "$quarantine" "$path"
+  done
+  codesign --verify --deep --strict "$bundle"
+  app_src="$bundle"
+  check "install from a quarantined signed app" install_app
+  verify_installed
+  check "source app keeps quarantine" has_quarantine "$bundle"
+  check "installed app keeps quarantine" has_quarantine "$app"
+  check "bundled LaunchDaemon plist keeps quarantine" has_quarantine "$app/Contents/Resources/Install/$label.charon.plist"
+  check "engine dependency retains unrelated xattr" test \
+    "$(sudo xattr -p io.github.abu-abbas.SwanBar.ci "$root/engine/versions/$dylib")" = "preserve this attribute"
+
+  # Recreate release packaging from the downloaded CI artifact. Apply the
+  # browser marker deterministically instead of relying on a GUI download.
+  mkdir "$fixture/release" "$mount"
+  ditto "$bundle" "$fixture/release/SwanBar.app"
+  ln -s /Applications "$fixture/release/Applications"
+  dmg="$fixture/SwanBar-hotfix.dmg"
+  hdiutil create -volname SwanBar -srcfolder "$fixture/release" -fs HFS+ -format UDZO "$dmg" >/dev/null
+  xattr -w com.apple.quarantine "$quarantine" "$dmg"
+  hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" >/dev/null
+  mounted=1
+  app_src="$mount/SwanBar.app"
+  check "downloaded DMG remains quarantined" has_quarantine "$dmg"
+  check "read-only release payload carries a quarantined charon plist" has_quarantine \
+    "$app_src/Contents/Resources/Install/$label.charon.plist"
+  check "reinstall from a quarantined release DMG" install_app
+  verify_installed
+
+  # A correctly signed fixture can fail at the final engine check. Verify the
+  # previous app and privileged jobs are restored and still usable.
+  before="$(shasum -a 256 "$app/Contents/_CodeSignature/CodeResources")"
+  broken="$fixture/Broken/SwanBar.app"
+  mkdir "$fixture/Broken"
+  ditto "$bundle" "$broken"
+  printf '\nci-missing-plugin\n' >> "$broken/Contents/Resources/Install/required-plugins"
+  codesign --force --sign - --options runtime --timestamp=none "$broken"
+  app_src="$broken"
+  if output="$(install_app 2>&1)"; then
+    echo "::error::Expected the invalid engine health check to fail"
+    exit 1
+  fi
+  printf '%s\n' "$output"
+  check "failure occurred in the engine health check" grep -Fq "charon didn't load the ci-missing-plugin plugin" <<< "$output"
+  check "the prior install was restored" grep -Fq "the previous install is back in place" <<< "$output"
+  check "rollback restored the previous signed app" test "$(shasum -a 256 "$app/Contents/_CodeSignature/CodeResources")" = "$before"
+  app_src="$bundle"
   verify_installed
   verify_idle_exit
   verify_uninstall
@@ -174,7 +274,7 @@ upgrade)
   security delete-generic-password -s com.swanbar.vpn -a ci-keychain-check >/dev/null || true
   ;;
 *)
-  echo "usage: install-test.sh clean|upgrade <SwanBar.app>" >&2; exit 1 ;;
+  echo "usage: install-test.sh clean|upgrade|quarantine <SwanBar.app>" >&2; exit 1 ;;
 esac
 
 [ "$failures" -eq 0 ] || { echo "$failures check(s) failed"; exit 1; }

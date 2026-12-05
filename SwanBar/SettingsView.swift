@@ -104,6 +104,11 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
+                    if viewModel.engineInstallErrorDetails != nil {
+                        Button("Setup Error Details…") {
+                            viewModel.showEngineInstallError()
+                        }
+                    }
                 } header: {
                     Text("VPN Engine")
                 } footer: {

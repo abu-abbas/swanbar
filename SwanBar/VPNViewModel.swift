@@ -46,6 +46,7 @@ final class VPNViewModel {
     var isSettingUpEngine = false
     var isCheckingEngine = false
     var engineMessage: String?
+    private(set) var engineInstallErrorDetails: String?
     var helperStatus: HelperStatus?
     /// Homebrew strongSwan left by older versions. It's never removed by SwanBar.
     var legacyFormulae: [String] = []
@@ -204,6 +205,7 @@ final class VPNViewModel {
         guard !isSettingUpEngine else { return }
         isSettingUpEngine = true
         engineMessage = nil
+        engineInstallErrorDetails = nil
         let wasConnected = state != .disconnected
         Task {
             defer { isSettingUpEngine = false }
@@ -232,14 +234,50 @@ final class VPNViewModel {
                 engineMessage = "The VPN engine is set up. SwanBar restarts from Applications."
                 relaunchFromApplications()
             case .failure(let error):
-                engineMessage = "\(error)"
+                if let installError = error as? EngineSetup.InstallError {
+                    engineMessage = installError.description
+                    engineInstallErrorDetails = installError.details
+                } else {
+                    engineMessage = "SwanBar couldn’t set up the VPN engine."
+                    engineInstallErrorDetails = String(describing: error)
+                }
                 await refreshEngineState()
                 if wasConnected, await controller.fetchCounters(profile: activeProfile) != nil {
                     startPolling()
                 } else if wasConnected {
                     markDisconnected(message: nil)
                 }
+                showEngineInstallError()
             }
+        }
+    }
+
+    func showEngineInstallError() {
+        guard let details = engineInstallErrorDetails else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "VPN Engine Setup Error"
+        alert.informativeText = engineMessage ?? "SwanBar couldn’t set up the VPN engine."
+
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 540, height: 230))
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+        let textView = NSTextView(frame: scrollView.bounds)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        textView.string = details
+        scrollView.documentView = textView
+        alert.accessoryView = scrollView
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Copy Error")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(details, forType: .string)
         }
     }
 
