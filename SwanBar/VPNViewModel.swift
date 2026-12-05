@@ -231,8 +231,11 @@ final class VPNViewModel {
             }.value
             switch result {
             case .success:
-                engineMessage = "The VPN engine is set up. SwanBar restarts from Applications."
-                relaunchFromApplications()
+                if wasConnected {
+                    markDisconnected(message: nil)
+                }
+                engineMessage = "The VPN engine is set up. Reopening SwanBar from Applications…"
+                await relaunchFromApplications()
             case .failure(let error):
                 if let installError = error as? EngineSetup.InstallError {
                     engineMessage = installError.description
@@ -305,12 +308,19 @@ final class VPNViewModel {
 
     /// The installer puts a root-owned copy in /Applications; that's the copy the helper
     /// trusts, so continue from there.
-    private func relaunchFromApplications() {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "sleep 1; /usr/bin/open -n /Applications/SwanBar.app"]
-        try? process.run()
-        NSApp.terminate(nil)
+    private func relaunchFromApplications() async {
+        let url = URL(fileURLWithPath: "/Applications/SwanBar.app", isDirectory: true)
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        do {
+            _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            NSApp.terminate(nil)
+        } catch {
+            await refreshEngineState()
+            engineMessage = "The VPN engine was installed. SwanBar couldn’t reopen from Applications."
+            engineInstallErrorDetails = "\(url.path)\n\n\(error)"
+            showEngineInstallError()
+        }
     }
 
     func toggleConnection() {
