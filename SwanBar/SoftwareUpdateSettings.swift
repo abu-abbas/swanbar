@@ -142,7 +142,7 @@ struct SoftwareUpdateSettings: View {
                     status = "Update check or download cancelled."
                 } else {
                     status = "Software Update could not finish."
-                    details = String(describing: error)
+                    details = (error as? EngineSetup.InstallError)?.details ?? String(describing: error)
                 }
             }
         }

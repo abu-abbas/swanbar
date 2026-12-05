@@ -115,6 +115,18 @@ test "$(baseline)" = 101
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 "$app_bin" --helper-self-test
 
+# The installer must roll back even before relaunch when the authenticated
+# candidate engine fails its required-plugin check.
+mkdir "$work/bad-engine"
+stage_app "$work/bad-engine/SwanBar.app" 1.0.3 103
+printf '\nota-ci-missing-plugin\n' >> "$work/bad-engine/SwanBar.app/Contents/Resources/Install/required-plugins"
+codesign --force --sign - --options runtime "$work/bad-engine/SwanBar.app"
+release "$work/bad-engine/SwanBar.app" 1.0.3 103 "$work/engine-request"
+if attempt "$work/engine-request" > "$work/failed-engine" 2>&1; then exit 1; fi
+grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engine"
+test "$(baseline)" = 101
+"$app_bin" --helper-self-test
+
 pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
 await_phase() {
   for i in {1..200}; do

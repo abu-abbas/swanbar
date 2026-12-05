@@ -13,6 +13,9 @@ enum OTAReplacement {
     static func install(from request: URL) throws {
         guard geteuid() == 0 else { throw HelperFailure("OTA installation requires administrator authorization.") }
         try exclusively {
+            guard !FileManager.default.fileExists(atPath: plist) else {
+                throw HelperFailure("A prior OTA recovery job is still present.")
+            }
             let user = try consoleUser()
             var held = true
             try EngineManager.acquireInstallationLock()
@@ -185,8 +188,14 @@ enum OTAReplacement {
             "ProgramArguments": [directory.appendingPathComponent("recovery-helper").path, "--ota-watch", id.uuidString]
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: config, format: .xml, options: 0)
-        try data.write(to: URL(fileURLWithPath: plist), options: .withoutOverwriting)
+        guard !FileManager.default.fileExists(atPath: plist) else {
+            throw HelperFailure("A prior OTA recovery job is still present.")
+        }
+        try data.write(to: URL(fileURLWithPath: plist), options: .atomic)
         guard chmod(plist, 0o644) == 0 else { throw HelperFailure("Could not secure the OTA recovery job.") }
+        // The independent job and its executable must survive before a
+        // transaction can be published or replacement is permitted.
+        sync()
         try ProcessRunner.runChecked("/bin/launchctl", ["bootstrap", "system", plist], timeout: 15,
                                      environment: EngineManager.environment)
     }
