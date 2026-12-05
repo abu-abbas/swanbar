@@ -258,12 +258,36 @@ enum OTAReplacement {
             try ProcessRunner.runChecked("/bin/launchctl", ["bootout", target], timeout: 15,
                                          environment: EngineManager.environment)
         }, removeAssets: {
+            let pending = try state.pending()
+            if let pending, workspace(pending.id) == directory, pending.phase == .committedCleanup {
+                try pruneCommittedEngines(pending)
+            }
             try removeIfPresent(URL(fileURLWithPath: plist))
             try removeIfPresent(directory)
-            if let pending = try state.pending(), workspace(pending.id) == directory {
+            if let pending, workspace(pending.id) == directory {
                 try state.completeCleanup(pending)
             }
         })
+    }
+
+    private static func pruneCommittedEngines(_ pending: OTAInstallState.Pending) throws {
+        try withEngineLock {
+            let active = try OTAPrivilegedStaging.readInstalledRelease()
+            let engine = URL(fileURLWithPath: PrivilegedPaths.installedApp)
+                .appendingPathComponent("Contents/Resources/Install/engine-id")
+            let expected = try String(contentsOf: engine, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard active.build == pending.build, EngineManager.engineID() == expected,
+                  try FileManager.default.destinationOfSymbolicLink(atPath: PrivilegedPaths.engineCurrent) == "versions/\(expected)" else {
+                throw HelperFailure("Committed application and active engine disagree. Recovery assets retained.")
+            }
+            try EngineManager.verify()
+            let versions = URL(fileURLWithPath: PrivilegedPaths.engineVersions, isDirectory: true)
+            for old in try FileManager.default.contentsOfDirectory(at: versions, includingPropertiesForKeys: nil)
+                where old.lastPathComponent != expected {
+                try removeIfPresent(old)
+            }
+        }
     }
 
     private static func removeIfPresent(_ url: URL) throws {

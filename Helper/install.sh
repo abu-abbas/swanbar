@@ -668,7 +668,11 @@ for _ in $(seq 1 40); do [ -z "$(job_pid "$charon_label")" ] && break; sleep 0.2
 # --- 6. Done: keep only the new engine -------------------------------------------------
 
 committing=0
-for old in "$root/engine/versions"/*; do
-  [ "$(basename "$old")" = "$engine_id" ] || rm -rf "$old"
-done
+# An OTA candidate is still provisional until the new app authenticates
+# startup. Its predecessor may have a different engine ID from engine_dest.
+if [ -z "$ota_id" ]; then
+  for old in "$root/engine/versions/"*; do
+    [ "$(basename "$old")" = "$engine_id" ] || rm -rf "$old"
+  done
+fi
 say "installed engine $engine_id for app cdhash $cdhash"

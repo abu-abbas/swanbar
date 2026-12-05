@@ -97,6 +97,30 @@ jobs:
             build/engine/check-engine.sh
             build/engine/sbom.cdx.json
           retention-days: 7
+      - name: Cache alternate OTA fixture engine
+        id: alternate
+        uses: actions/cache@v4
+        with:
+          path: build/ota-engine
+          key: ota-engine-v1-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('engine/**', 'tools/sbom.sh') }}
+      - name: Build a second engine with its own install prefix
+        if: steps.alternate.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/ota-fixture
+          cp -R engine tools build/ota-fixture/
+          sed -i '' 's/^ENGINE_REVISION=.*/&-ota-ci/' build/ota-fixture/engine/versions.env
+          build/ota-fixture/engine/build.sh build/ota-engine
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ota-engine
+          path: |
+            build/ota-engine/engine.tar.gz
+            build/ota-engine/engine.tar.gz.sha256
+            build/ota-engine/engine-id
+            build/ota-engine/required-plugins
+            build/ota-engine/check-engine.sh
+            build/ota-engine/sbom.cdx.json
+          retention-days: 7
 
   vpn-gateway:
     name: Build isolated VPN test gateway
@@ -305,5 +329,9 @@ jobs:
           path: build
       - name: Unzip
         run: ditto -x -k build/SwanBar.app.zip build/app
+      - uses: actions/download-artifact@v4
+        with:
+          name: ota-engine
+          path: build/ota-engine
       - name: Exercise the privileged OTA lifecycle
-        run: bash ci/ota-install-test.sh build/app/SwanBar.app "${{ matrix.scenario }}"
+        run: bash ci/ota-install-test.sh build/app/SwanBar.app "${{ matrix.scenario }}" build/ota-engine
