@@ -170,6 +170,9 @@ test_startup() {
 test_recovery() {
   mkdir "$work/interruption"
   stage_app "$work/interruption/SwanBar.app" 1.0.4 104
+  printf '%s\n' 'import AppKit' 'NSApplication.shared.run()' > "$work/interruption.swift"
+  xcrun swiftc "$work/interruption.swift" -o "$work/interruption/SwanBar.app/Contents/MacOS/SwanBar"
+  codesign --force --sign - --options runtime "$work/interruption/SwanBar.app"
   release "$work/interruption/SwanBar.app" 1.0.4 104 "$work/interruption-request"
 
   pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
@@ -239,7 +242,17 @@ test_recovery() {
     fi
     # The installer owns the shared lock and may still be replacing files.
     # Kill its coordinator without stopping sudo or its job-control monitor.
-    test "$(pending_phase)" = replacing
+    case "$(pending_phase)" in replacing|awaitingHealth) ;; *) return 1 ;; esac
+    if bounded sudo -n "$privileged" --ota-install "$work/interruption-request" > "$work/concurrent-refused" 2>&1; then
+      echo "A second OTA coordinator entered the pending transaction." >&2
+      return 1
+    fi
+    grep -F "Another OTA installation or recovery is already running" "$work/concurrent-refused"
+    if bounded sudo -n /bin/bash "$work/old/SwanBar.app/Contents/Resources/Install/uninstall.sh" > "$work/uninstall-refused" 2>&1; then
+      echo "Uninstall removed a pending OTA transaction." >&2
+      return 1
+    fi
+    grep -E "awaiting verification or recovery|setup or a VPN operation is already running" "$work/uninstall-refused"
   }
   start_interruption
   terminate_coordinator
