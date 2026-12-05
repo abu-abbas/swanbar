@@ -34,6 +34,7 @@ let package = Package(
                 "OTAReleaseTrust.swift",
                 "OTADownload.swift",
                 "OTAInstallState.swift",
+                "OTAWatchdogCleanup.swift",
                 "OTAPrivilegedStaging.swift",
             ]
         ),

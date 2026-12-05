@@ -253,19 +253,16 @@ enum OTAReplacement {
             try ProcessRunner.run("/bin/launchctl", ["print", target], timeout: 15,
                                   environment: EngineManager.environment).exitCode
         }
-        let status = try registration()
-        if status == 0 {
+        try OTAWatchdogCleanup.run(registration: registration, unregister: {
             try ProcessRunner.runChecked("/bin/launchctl", ["bootout", target], timeout: 15,
                                          environment: EngineManager.environment)
-        }
-        guard (status == 0 || status == 113), try registration() == 113 else {
-            throw HelperFailure("Could not confirm recovery watchdog deregistration. Recovery files retained.")
-        }
-        try removeIfPresent(URL(fileURLWithPath: plist))
-        try removeIfPresent(directory)
-        if let pending = try state.pending(), workspace(pending.id) == directory {
-            try state.completeCleanup(pending)
-        }
+        }, removeAssets: {
+            try removeIfPresent(URL(fileURLWithPath: plist))
+            try removeIfPresent(directory)
+            if let pending = try state.pending(), workspace(pending.id) == directory {
+                try state.completeCleanup(pending)
+            }
+        })
     }
 
     private static func removeIfPresent(_ url: URL) throws {
