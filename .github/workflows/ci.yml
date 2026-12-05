@@ -287,10 +287,14 @@ jobs:
         run: ci/install-test.sh "${{ matrix.scenario }}" build/app/SwanBar.app
 
   ota-install:
-    name: Secure OTA lifecycle (macOS)
+    name: Secure OTA lifecycle (${{ matrix.scenario }})
     needs: app
     runs-on: xcode-27
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [startup, recovery]
     steps:
       - uses: actions/checkout@v4
       - name: Select newest Xcode
@@ -302,4 +306,4 @@ jobs:
       - name: Unzip
         run: ditto -x -k build/SwanBar.app.zip build/app
       - name: Exercise the privileged OTA lifecycle
-        run: bash ci/ota-install-test.sh build/app/SwanBar.app
+        run: bash ci/ota-install-test.sh build/app/SwanBar.app "${{ matrix.scenario }}"
