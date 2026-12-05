@@ -12,6 +12,8 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             Form {
+                SoftwareUpdateSettings()
+
                 Section {
                     ForEach(viewModel.profiles) { profile in
                         NavigationLink(value: profile.id) {
