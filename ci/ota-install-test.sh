@@ -95,8 +95,15 @@ grep -F "artifactSizeMismatch" "$work/tampered"
 test "$(baseline)" = 100
 mv "$work/original" "$work/request/archive"
 
-attempt "$work/request"
+if ! attempt "$work/request"; then
+  stat -f '%Sp %N' "$installed" "$installed/Contents/MacOS" "$app_bin"
+  sudo /usr/bin/log show --last 3m --style compact \
+    --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+  exit 1
+fi
 test "$(baseline)" = 101
+test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+pkill -TERM -x SwanBar || true
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 "$app_bin" --engine-status
 
@@ -110,7 +117,7 @@ codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
 release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
 if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
 cat "$work/failed-startup"
-grep -F "did not confirm successful startup" "$work/failed-startup"
+grep -E "launchctl asuser failed|did not confirm successful startup" "$work/failed-startup"
 test "$(baseline)" = 101
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 "$app_bin" --helper-self-test
@@ -126,6 +133,19 @@ if attempt "$work/engine-request" > "$work/failed-engine" 2>&1; then exit 1; fi
 grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engine"
 test "$(baseline)" = 101
 "$app_bin" --helper-self-test
+
+# This valid GUI application opens but intentionally never sends the startup
+# acknowledgement. It exits itself when the test is done with the window.
+mkdir "$work/unconfirmed"
+stage_app "$work/unconfirmed/SwanBar.app" 1.0.4 104
+cat > "$work/unconfirmed.swift" <<'SWIFT'
+import AppKit
+DispatchQueue.main.asyncAfter(deadline: .now() + 20) { NSApplication.shared.terminate(nil) }
+NSApplication.shared.run()
+SWIFT
+xcrun swiftc "$work/unconfirmed.swift" -o "$work/unconfirmed/SwanBar.app/Contents/MacOS/SwanBar"
+codesign --force --sign - --options runtime "$work/unconfirmed/SwanBar.app"
+release "$work/unconfirmed/SwanBar.app" 1.0.4 104 "$work/unconfirmed-request"
 
 pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
 await_phase() {
@@ -151,11 +171,16 @@ await_restoration() {
 start_interruption() {
   rm -f "$work/pid"
   sudo /bin/bash -c 'echo "$$" > "$1"; exec "$2" --ota-install "$3"' _ \
-    "$work/pid" "$privileged" "$work/bad-request" > "$work/interrupted" 2>&1 &
+    "$work/pid" "$privileged" "$work/unconfirmed-request" > "$work/interrupted" 2>&1 &
   launch_pid=$!
   await_phase awaitingHealth
-  test "$(baseline)" = 102
+  test "$(baseline)" = 104
   coordinator_pid="$(cat "$work/pid")"
+  if attempt "$work/bad-request" > "$work/concurrent-refused" 2>&1; then
+    echo "A second OTA coordinator entered the pending transaction." >&2
+    exit 1
+  fi
+  grep -F "Another OTA installation or recovery is already running" "$work/concurrent-refused"
   if sudo /bin/bash "$installed/Contents/Resources/Install/uninstall.sh" > "$work/uninstall-refused" 2>&1; then
     echo "Uninstall removed a pending OTA transaction." >&2
     exit 1

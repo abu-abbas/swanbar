@@ -52,6 +52,11 @@ struct SoftwareUpdateSettings: View {
                     Button("Cancel") { task?.cancel() }
                 }
             }
+            if candidate != nil, snapshot != nil, vpn.state != .disconnected {
+                Text("Disconnect the VPN before installing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if let status {
                 Text(status)
                     .font(.caption)

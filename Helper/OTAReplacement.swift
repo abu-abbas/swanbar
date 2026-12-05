@@ -12,7 +12,7 @@ enum OTAReplacement {
 
     static func install(from request: URL) throws {
         guard geteuid() == 0 else { throw HelperFailure("OTA installation requires administrator authorization.") }
-        try exclusively {
+        try exclusively(wait: false) {
             guard !FileManager.default.fileExists(atPath: plist) else {
                 throw HelperFailure("A prior OTA recovery job is still present.")
             }
@@ -81,7 +81,7 @@ enum OTAReplacement {
 
     static func watchdog(id: UUID) throws {
         guard geteuid() == 0 else { throw HelperFailure("OTA recovery requires root.") }
-        try exclusively {
+        try exclusively(wait: true) {
             let pending = try state.pending()
             if pending?.id == id {
                 try recover()
@@ -170,7 +170,7 @@ enum OTAReplacement {
         URL(fileURLWithPath: PrivilegedPaths.updates).appendingPathComponent("ota-\(id.uuidString)")
     }
 
-    private static func exclusively(_ operation: () throws -> Void) throws {
+    private static func exclusively(wait: Bool, _ operation: () throws -> Void) throws {
         guard InstallationVerifier.problems(atFile: PrivilegedPaths.updates).isEmpty else {
             throw HelperFailure("Unsafe OTA staging directory.")
         }
@@ -178,7 +178,9 @@ enum OTAReplacement {
         let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw HelperFailure("Could not open the OTA coordinator lock.") }
         defer { _ = close(fd) }
-        guard flock(fd, LOCK_EX) == 0 else { throw HelperFailure("Could not lock the OTA coordinator.") }
+        guard flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) == 0 else {
+            throw HelperFailure("Another OTA installation or recovery is already running.")
+        }
         try operation()
     }
 

@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import OSLog
 import SwiftUI
 
 @main
@@ -20,7 +21,11 @@ struct SwanBarApp: App {
             DispatchQueue.main.async {
                 Task {
                     do { try await HelperClient.shared.confirmOTAStartup(id) }
-                    catch { NSApp.terminate(nil) }
+                    catch {
+                        Logger(subsystem: PrivilegedPaths.appBundleIdentifier, category: "OTAStartup")
+                            .error("Update startup verification failed: \(String(describing: error), privacy: .private)")
+                        NSApp.terminate(nil)
+                    }
                 }
             }
         }
