@@ -20,6 +20,17 @@ for arg in "$@"; do
 done
 [ "$(id -u)" -eq 0 ] || { echo "must run as root" >&2; exit 1; }
 
+lock="/var/run/$label.install.lock"
+shlock -f "$lock" -p $$ || { echo "SwanBar setup or a VPN operation is already running." >&2; exit 1; }
+trap 'rm -f "$lock"' EXIT
+journal="$root/updates/ota-journal.json"
+if [ -e "$journal" ]; then
+  if ! plutil -lint "$journal" >/dev/null 2>&1 || plutil -extract pending.id raw -o - "$journal" >/dev/null 2>&1; then
+    echo "SwanBar has an update awaiting verification or recovery. Uninstall would remove the recovery files." >&2
+    exit 1
+  fi
+fi
+
 charon_pid=$(launchctl print "system/$label.charon" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }' || true)
 if [ -n "$charon_pid" ] && [ "$allow_disconnect" -ne 1 ]; then
   echo "SwanBar's VPN engine is running (pid $charon_pid). Disconnect first, or pass --allow-disconnect." >&2

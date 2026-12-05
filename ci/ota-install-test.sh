@@ -156,6 +156,11 @@ start_interruption() {
   await_phase awaitingHealth
   test "$(baseline)" = 102
   coordinator_pid="$(cat "$work/pid")"
+  if sudo /bin/bash "$installed/Contents/Resources/Install/uninstall.sh" > "$work/uninstall-refused" 2>&1; then
+    echo "Uninstall removed a pending OTA transaction." >&2
+    exit 1
+  fi
+  grep -F "awaiting verification or recovery" "$work/uninstall-refused"
 }
 start_interruption
 sudo kill -KILL "$coordinator_pid"
