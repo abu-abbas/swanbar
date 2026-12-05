@@ -62,7 +62,7 @@ done
 [ -d "$src/Contents" ] && [ ! -L "$src" ] || die "$src isn't an app bundle"
 
 # One install at a time. shlock clears a lock left by a process that no longer exists.
-shlock -f "$lock" -p $$ || die "another SwanBar install is running"
+shlock -f "$lock" -p $$ || die "another SwanBar install or VPN operation is running"
 
 committing=0
 installed_app=0

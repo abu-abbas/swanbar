@@ -118,6 +118,15 @@ clean)
   check "no Homebrew on this Mac now" bash -c "! command -v brew >/dev/null && [ ! -e /opt/homebrew ]"
   check "install" install_app
   verify_installed
+  # A separate root process holds the exact lock used by the installer and helper.
+  # Use a live shell PID so shlock cannot mistake the fixture for an abandoned lock.
+  lock_path="/var/run/$label.install.lock"
+  sudo shlock -f "$lock_path" -p "$$"
+  blocked_output="$("$bin" --helper-self-test 2>&1)" && blocked_status=0 || blocked_status=$?
+  sudo rm -f "$lock_path"
+  check "helper refuses to start charon during installation" test "$blocked_status" -eq 1
+  check "helper identifies an installation lock conflict" grep -Fq "setup or a VPN operation is already in progress" <<< "$blocked_output"
+  check "lock conflict left charon stopped" test -z "$(job_pid "$label.charon")"
   check "installing the same app again is a no-op that succeeds" install_app
   verify_installed
   verify_idle_exit

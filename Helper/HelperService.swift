@@ -106,6 +106,13 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
     func connect(profile profileData: Data, psk: String, xauthPassword: String, reply: @escaping ([String]?, String?) -> Void) {
         queue.async {
             do {
+                try EngineManager.acquireInstallationLock()
+            } catch {
+                reply(nil, "\(error)")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock() }
+            do {
                 let profile = try JSONDecoder().decode(VPNProfile.self, from: profileData)
                 guard self.isValidConnectionName(profile.connectionName) else {
                     throw HelperFailure("Invalid connection name")
@@ -143,6 +150,13 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func disconnect(connectionName: String, reply: @escaping (String?) -> Void) {
         queue.async {
+            do {
+                try EngineManager.acquireInstallationLock()
+            } catch {
+                reply("\(error)")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock() }
             guard self.isValidConnectionName(connectionName) else {
                 reply("Invalid connection name")
                 return
@@ -262,6 +276,13 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func selfTest(reply: @escaping (String?, String?) -> Void) {
         queue.async {
+            do {
+                try EngineManager.acquireInstallationLock()
+            } catch {
+                reply(nil, "\(error)")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock() }
             let wasRunning = EngineManager.isCharonRunning()
             do {
                 try EngineManager.startCharon()

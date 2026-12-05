@@ -43,6 +43,23 @@ enum EngineManager {
     /// Only system tools are on the path for anything the helper runs.
     static let environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"]
     private static let launchctl = "/bin/launchctl"
+    private static let installationLock = "/var/run/io.github.abu-abbas.SwanBar.install.lock"
+
+    // Use the same shlock as install.sh. Its owner is this helper's PID, so a
+    // terminated helper cannot hold the installer indefinitely.
+    static func acquireInstallationLock() throws {
+        let result = try ProcessRunner.run(
+            "/usr/bin/shlock", ["-f", installationLock, "-p", String(getpid())],
+            timeout: 10, environment: environment
+        )
+        guard result.exitCode == 0 else {
+            throw HelperFailure("SwanBar setup or a VPN operation is already in progress.")
+        }
+    }
+
+    static func releaseInstallationLock() {
+        unlink(installationLock)
+    }
 
     /// The installed engine's ID, e.g. "strongswan-6.1.0-1", from where `current` points.
     static func engineID() -> String? {
