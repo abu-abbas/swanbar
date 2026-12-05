@@ -134,7 +134,7 @@ public nonisolated struct OTAInstallState {
         return try operation(&journal)
     }
 
-    private var stateFile: URL { directory.appendingPathComponent("ota-journal.json") }
+    private var stateFile: URL { directory.appendingPathComponent("ota-journal.plist") }
 
     private func load() throws -> Journal {
         let descriptor = open(stateFile.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
@@ -144,7 +144,7 @@ public nonisolated struct OTAInstallState {
         defer { try? file.close() }
         try validateFile(descriptor)
         guard let data = try file.read(upToCount: 4097), data.count <= 4096,
-              let journal = try? JSONDecoder().decode(Journal.self, from: data),
+              let journal = try? PropertyListDecoder().decode(Journal.self, from: data),
               journal.pending.map({ $0.build > journal.acceptedBuild }) ?? true else {
             throw JournalError.invalidJournal
         }
@@ -168,7 +168,9 @@ public nonisolated struct OTAInstallState {
             try? file.close()
             unlink(temporary.path)
         }
-        try file.write(contentsOf: JSONEncoder().encode(journal))
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .xml
+        try file.write(contentsOf: encoder.encode(journal))
         guard fsync(descriptor) == 0, rename(temporary.path, stateFile.path) == 0 else {
             throw JournalError.persistence
         }

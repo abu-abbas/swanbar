@@ -23,7 +23,7 @@ done
 lock="/var/run/$label.install.lock"
 shlock -f "$lock" -p $$ || { echo "SwanBar setup or a VPN operation is already running." >&2; exit 1; }
 trap 'rm -f "$lock"' EXIT
-journal="$root/updates/ota-journal.json"
+journal="$root/updates/ota-journal.plist"
 if [ -e "$journal" ]; then
   if ! plutil -lint "$journal" >/dev/null 2>&1 || plutil -extract pending.id raw -o - "$journal" >/dev/null 2>&1; then
     echo "SwanBar has an update awaiting verification or recovery. Uninstall would remove the recovery files." >&2

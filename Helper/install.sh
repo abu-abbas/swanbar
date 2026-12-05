@@ -73,7 +73,7 @@ fi
 shlock -f "$lock" -p $$ || die "another SwanBar install or VPN operation is running"
 # Read only under the shared lock. No standalone setup may overwrite a
 # pending transaction's install or invalidate its saved recovery files.
-journal="$root/updates/ota-journal.json"
+journal="$root/updates/ota-journal.plist"
 pending=""
 if [ -e "$journal" ]; then
   if ! plutil -lint "$journal" >/dev/null 2>&1; then

@@ -9,7 +9,7 @@ label=io.github.abu-abbas.SwanBar
 installed=/Applications/SwanBar.app
 privileged="/Library/PrivilegedHelperTools/$label.helper"
 app_bin="$installed/Contents/MacOS/SwanBar"
-journal=/Library/SwanBar/updates/ota-journal.json
+journal=/Library/SwanBar/updates/ota-journal.plist
 cleanup() {
   sudo launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
   rm -rf "$work"
