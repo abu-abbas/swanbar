@@ -9,7 +9,7 @@ public nonisolated struct OTAInstallState {
     }
 
     public enum Phase: String, Codable, Sendable {
-        case prepared, replacing, awaitingHealth, healthy, recovering
+        case prepared, replacing, awaitingHealth, healthy, recovering, committedCleanup, restoredCleanup
     }
 
     public struct Pending: Codable, Equatable, Sendable {
@@ -70,7 +70,7 @@ public nonisolated struct OTAInstallState {
     public func beginRecovery(_ transaction: Pending) throws -> Pending {
         try locked { journal in
             guard journal.pending == transaction else { throw JournalError.wrongTransaction }
-            guard transaction.phase != .healthy else { throw JournalError.invalidPhase }
+            guard transaction.phase != .healthy && transaction.phase != .committedCleanup && transaction.phase != .restoredCleanup else { throw JournalError.invalidPhase }
             var next = transaction
             next.phase = .recovering
             journal.pending = next
@@ -94,16 +94,16 @@ public nonisolated struct OTAInstallState {
     /// Called by the privileged coordinator after the new application and engine
     /// prove healthy. Commit the new floor and clear pending in a single rename.
     public func commitHealthy(_ transaction: Pending) throws {
-        try finish(transaction, commit: true)
+        try retainForCleanup(transaction, commit: true)
     }
 
     /// Called after the privileged coordinator verifies restoration of the saved
     /// application and engine. Recovery leaves the committed floor intact.
     public func recordRecovery(_ transaction: Pending) throws {
-        try finish(transaction, commit: false)
+        try retainForCleanup(transaction, commit: false)
     }
 
-    private func finish(_ transaction: Pending, commit: Bool) throws {
+    private func retainForCleanup(_ transaction: Pending, commit: Bool) throws {
         try locked { journal in
             guard journal.pending == transaction else { throw JournalError.wrongTransaction }
             if commit {
@@ -111,6 +111,19 @@ public nonisolated struct OTAInstallState {
                 journal.acceptedBuild = max(journal.acceptedBuild, transaction.build)
             } else {
                 guard transaction.phase == .recovering else { throw JournalError.invalidPhase }
+            }
+            var next = transaction
+            next.phase = commit ? .committedCleanup : .restoredCleanup
+            journal.pending = next
+            try persist(journal)
+        }
+    }
+
+    public func completeCleanup(_ transaction: Pending) throws {
+        try locked { journal in
+            guard journal.pending == transaction else { throw JournalError.wrongTransaction }
+            guard transaction.phase == .committedCleanup || transaction.phase == .restoredCleanup else {
+                throw JournalError.invalidPhase
             }
             journal.pending = nil
             try persist(journal)
@@ -145,7 +158,7 @@ public nonisolated struct OTAInstallState {
         try validateFile(descriptor)
         guard let data = try file.read(upToCount: 4097), data.count <= 4096,
               let journal = try? PropertyListDecoder().decode(Journal.self, from: data),
-              journal.pending.map({ $0.build > journal.acceptedBuild }) ?? true else {
+              journal.pending.map({ $0.phase == .committedCleanup ? $0.build == journal.acceptedBuild : $0.build > journal.acceptedBuild }) ?? true else {
             throw JournalError.invalidJournal
         }
         return journal

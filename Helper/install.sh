@@ -71,19 +71,27 @@ if [ "$recover" -eq 0 ]; then
   [ -d "$src/Contents" ] && [ ! -L "$src" ] || die "$src isn't an app bundle"
 fi
 shlock -f "$lock" -p $$ || die "another SwanBar install or VPN operation is running"
+lock_identity="$(stat -f '%d:%i' "$lock")"
+release_owned_lock() {
+  local identity owner
+  identity="$(stat -f '%d:%i' "$lock" 2>/dev/null)" || return 0
+  owner="$(tr -d '[:space:]' < "$lock")" || return 0
+  if [ "$identity" = "$lock_identity" ] && [ "$owner" = "$$" ]; then rm -f "$lock"; fi
+}
+
 # Read only under the shared lock. No standalone setup may overwrite a
 # pending transaction's install or invalidate its saved recovery files.
 journal="$root/updates/ota-journal.plist"
 pending=""
 if [ -e "$journal" ]; then
   if ! plutil -lint "$journal" >/dev/null 2>&1; then
-    rm -f "$lock"
+    release_owned_lock
     die "OTA journal is unreadable"
   fi
   pending="$(plutil -extract pending.id raw -o - "$journal" 2>/dev/null || true)"
 fi
 if [ "$pending" != "$ota_id" ]; then
-  rm -f "$lock"
+  release_owned_lock
   die "another OTA update is awaiting verification or recovery"
 fi
 committing=0
@@ -105,7 +113,7 @@ on_exit() {
   if [ -z "$ota_id" ]; then
     [ -n "$stage" ] && rm -rf "$stage"
   fi
-  rm -f "$lock"
+  release_owned_lock
   exit "$status"
 }
 trap on_exit EXIT

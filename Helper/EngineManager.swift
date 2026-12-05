@@ -45,9 +45,14 @@ enum EngineManager {
     private static let launchctl = "/bin/launchctl"
     private static let installationLock = "/var/run/io.github.abu-abbas.SwanBar.install.lock"
 
-    // Use the same shlock as install.sh. Its owner is this helper's PID, so a
-    // terminated helper cannot hold the installer indefinitely.
-    static func acquireInstallationLock(allowPendingOTA: Bool = false) throws {
+    private static let lockState = NSLock()
+    private static var lockToken: UUID?
+    private static var lockIdentity: (dev_t, ino_t)?
+
+    static func acquireInstallationLock(allowPendingOTA: Bool = false) throws -> UUID {
+        lockState.lock()
+        defer { lockState.unlock() }
+        guard lockIdentity == nil else { throw HelperFailure("A VPN operation already holds the installer lock.") }
         let result = try ProcessRunner.run(
             "/usr/bin/shlock", ["-f", installationLock, "-p", String(getpid())],
             timeout: 10, environment: environment
@@ -55,20 +60,42 @@ enum EngineManager {
         guard result.exitCode == 0 else {
             throw HelperFailure("SwanBar setup or a VPN operation is already in progress.")
         }
+        lockIdentity = installationLockIdentity()
+        guard lockIdentity != nil else { throw HelperFailure("Cannot verify installer lock ownership.") }
+        let token = UUID()
+        lockToken = token
         if !allowPendingOTA {
             do {
                 guard try OTAInstallState.system.pending() == nil else {
                     throw HelperFailure("SwanBar is verifying or recovering an update.")
                 }
             } catch {
-                releaseInstallationLock()
+                releaseOwnedInstallationLock()
                 throw error
             }
         }
+        return token
     }
 
-    static func releaseInstallationLock() {
-        unlink(installationLock)
+    static func releaseInstallationLock(_ token: UUID) {
+        lockState.lock()
+        defer { lockState.unlock() }
+        if lockToken == token { releaseOwnedInstallationLock() }
+    }
+
+    private static func installationLockIdentity() -> (dev_t, ino_t)? {
+        var info = stat()
+        guard lstat(installationLock, &info) == 0, info.st_uid == 0, info.st_mode & S_IFMT == S_IFREG,
+              let contents = try? String(contentsOfFile: installationLock, encoding: .utf8),
+              contents.trimmingCharacters(in: .whitespacesAndNewlines) == String(getpid()) else { return nil }
+        return (info.st_dev, info.st_ino)
+    }
+
+    private static func releaseOwnedInstallationLock() {
+        defer { lockIdentity = nil; lockToken = nil }
+        if let owned = lockIdentity, let current = installationLockIdentity(), owned == current {
+            unlink(installationLock)
+        }
     }
 
     /// The installed engine's ID, e.g. "strongswan-6.1.0-1", from where `current` points.

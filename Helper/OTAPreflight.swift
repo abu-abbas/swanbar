@@ -8,8 +8,8 @@ enum OTAPreflight {
     static func run() throws {
         guard geteuid() == 0 else { throw HelperFailure("OTA preflight requires root authorization.") }
         // Serialize with engine startup and the installer for the whole preflight.
-        try EngineManager.acquireInstallationLock()
-        defer { EngineManager.releaseInstallationLock() }
+        let lease = try EngineManager.acquireInstallationLock()
+        defer { EngineManager.releaseInstallationLock(lease) }
         guard !EngineManager.isCharonRunning() else {
             throw HelperFailure("Disconnect the VPN before installing an update.")
         }

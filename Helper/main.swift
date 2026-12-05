@@ -48,6 +48,7 @@ let listenerDelegate = HelperListenerDelegate()
 let listener = NSXPCListener(machServiceName: PrivilegedPaths.machServiceName)
 listener.delegate = listenerDelegate
 listener.resume()
+DispatchQueue.global(qos: .utility).async { OTAReplacement.cleanupAfterWatchdog() }
 // Exits again if no app connects (e.g. launchd started it for a message that was refused).
 HelperService.shared.scheduleIdleExit()
 RunLoop.main.run()

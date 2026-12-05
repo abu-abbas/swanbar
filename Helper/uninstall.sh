@@ -22,7 +22,15 @@ done
 
 lock="/var/run/$label.install.lock"
 shlock -f "$lock" -p $$ || { echo "SwanBar setup or a VPN operation is already running." >&2; exit 1; }
-trap 'rm -f "$lock"' EXIT
+lock_identity="$(stat -f '%d:%i' "$lock")"
+release_owned_lock() {
+  local identity owner
+  identity="$(stat -f '%d:%i' "$lock" 2>/dev/null)" || return 0
+  owner="$(tr -d '[:space:]' < "$lock")" || return 0
+  if [ "$identity" = "$lock_identity" ] && [ "$owner" = "$$" ]; then rm -f "$lock"; fi
+}
+
+trap 'release_owned_lock' EXIT
 journal="$root/updates/ota-journal.plist"
 if [ -e "$journal" ]; then
   if ! plutil -lint "$journal" >/dev/null 2>&1 || plutil -extract pending.id raw -o - "$journal" >/dev/null 2>&1; then

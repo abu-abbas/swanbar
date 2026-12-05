@@ -28,6 +28,9 @@ final class OTAInstallStateTests: XCTestCase {
         }
         let healthy = try state.recordHealthy(awaiting)
         try reopened.commitHealthy(healthy)
+        let committed = try XCTUnwrap(state.pending())
+        XCTAssertEqual(committed.phase, .committedCleanup)
+        try state.completeCleanup(committed)
         XCTAssertEqual(try state.floor(installedBuild: 10), 12)
         XCTAssertThrowsError(try state.begin(build: 12, installedBuild: 10)) {
             XCTAssertEqual($0 as? OTAInstallState.JournalError, .staleBuild)
@@ -40,6 +43,9 @@ final class OTAInstallStateTests: XCTestCase {
         XCTAssertEqual(try reopened.pending(), interrupted)
         let recovering = try reopened.beginRecovery(interrupted)
         try state.recordRecovery(recovering)
+        let restored = try XCTUnwrap(reopened.pending())
+        XCTAssertEqual(restored.phase, .restoredCleanup)
+        try reopened.completeCleanup(restored)
         XCTAssertEqual(try state.floor(installedBuild: 10), 12)
         XCTAssertNil(try state.pending())
     }

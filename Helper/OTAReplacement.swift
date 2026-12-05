@@ -13,13 +13,14 @@ enum OTAReplacement {
     static func install(from request: URL) throws {
         guard geteuid() == 0 else { throw HelperFailure("OTA installation requires administrator authorization.") }
         try exclusively(wait: false) {
+            try resumeCleanup()
             guard !FileManager.default.fileExists(atPath: plist) else {
                 throw HelperFailure("A prior OTA recovery job is still present.")
             }
             let user = try consoleUser()
             var held = true
-            try EngineManager.acquireInstallationLock()
-            defer { if held { EngineManager.releaseInstallationLock() } }
+            let lease = try EngineManager.acquireInstallationLock()
+            defer { if held { EngineManager.releaseInstallationLock(lease) } }
             guard !EngineManager.isCharonRunning() else { throw HelperFailure("Disconnect the VPN before updating.") }
             try EngineManager.verify()
             let previous = try OTAPrivilegedStaging.readInstalledRelease()
@@ -47,7 +48,7 @@ enum OTAReplacement {
                     try installRecoveryJob(directory, id: id)
                     let transaction = try state.begin(build: release.build, installedBuild: previous.build, id: id)
                     let replacing = try state.beginReplacement(transaction)
-                    EngineManager.releaseInstallationLock()
+                    EngineManager.releaseInstallationLock(lease)
                     held = false
                     try installer(replacing, recovering: false, app: app)
                     let awaiting = try state.awaitHealth(replacing)
@@ -56,7 +57,7 @@ enum OTAReplacement {
                     for _ in 0..<120 {
                         if let current = try state.pending(), current.id == transaction.id, current.phase == .healthy {
                             try state.commitHealthy(current)
-                            finish(directory)
+                            try finish(directory)
                             return
                         }
                         Thread.sleep(forTimeInterval: 0.5)
@@ -64,7 +65,7 @@ enum OTAReplacement {
                     throw HelperFailure("The updated app did not confirm successful startup and engine health.")
                 } catch {
                     if held {
-                        EngineManager.releaseInstallationLock()
+                        EngineManager.releaseInstallationLock(lease)
                         held = false
                     }
                     do {
@@ -73,7 +74,7 @@ enum OTAReplacement {
                             // with a timeout. Report the durable outcome.
                             if try recover() { return }
                         } else {
-                            finish(directory)
+                            try finish(directory)
                         }
                     }
                     catch let recovery { throw HelperFailure("Update failed: \(error)\nRecovery remains pending: \(recovery)\nRecovery files: \(directory.path)") }
@@ -86,20 +87,44 @@ enum OTAReplacement {
     static func watchdog(id: UUID) throws {
         guard geteuid() == 0 else { throw HelperFailure("OTA recovery requires root.") }
         try exclusively(wait: true) {
-            let pending = try state.pending()
-            if pending?.id == id {
-                try recover()
-            } else if pending == nil {
-                finish(workspace(id))
+            if let pending = try state.pending() {
+                guard pending.id == id else { return }
+                _ = try recover(finalize: false)
             }
+            // The ordinary helper belongs to a different launchd job. It can
+            // unregister this watchdog after we release the coordinator lock.
+            try ProcessRunner.runChecked("/bin/launchctl", [
+                "kickstart", "-k", "system/\(PrivilegedPaths.machServiceName)"
+            ], timeout: 15, environment: EngineManager.environment)
+        }
+    }
+
+    static func cleanupAfterWatchdog() {
+        do { try exclusively(wait: true) { try resumeCleanup() } }
+        catch { NSLog("SwanBar OTA cleanup pending: %@", String(describing: error)) }
+    }
+
+    private static func resumeCleanup() throws {
+        if let pending = try state.pending(), pending.phase == .committedCleanup || pending.phase == .restoredCleanup {
+            try finish(workspace(pending.id))
+        } else if try state.pending() == nil, FileManager.default.fileExists(atPath: plist) {
+            let data = try Data(contentsOf: URL(fileURLWithPath: plist))
+            let job = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            guard let args = job?["ProgramArguments"] as? [String], args.count == 3,
+                  let id = UUID(uuidString: args[2]),
+                  args[0] == workspace(id).appendingPathComponent("recovery-helper").path,
+                  args[1] == "--ota-watch" else {
+                throw HelperFailure("Unrecognized recovery job. Recovery files retained.")
+            }
+            try finish(workspace(id))
         }
     }
 
     /// Called only by the XPC listener after its code signing requirement has
     /// authenticated the newly installed SwanBar process.
     static func confirmStartup(_ identifier: UUID) throws {
-        try EngineManager.acquireInstallationLock(allowPendingOTA: true)
-        defer { EngineManager.releaseInstallationLock() }
+        let lease = try EngineManager.acquireInstallationLock(allowPendingOTA: true)
+        defer { EngineManager.releaseInstallationLock(lease) }
         guard let pending = try state.pending(), pending.id == identifier, pending.phase == .awaitingHealth,
               try OTAPrivilegedStaging.readInstalledRelease().build == pending.build else {
             throw HelperFailure("Startup confirmation does not match the pending update.")
@@ -109,11 +134,12 @@ enum OTAReplacement {
     }
 
     @discardableResult
-    private static func recover() throws -> Bool {
+    private static func recover(finalize: Bool = true) throws -> Bool {
         // Acquire the engine lock before deciding whether a health check won
         // the race. Once recovering is durable, a late acknowledgement fails.
         let pending: OTAInstallState.Pending? = try withEngineLock {
             guard let current = try state.pending() else { return nil }
+            if current.phase == .committedCleanup || current.phase == .restoredCleanup { return current }
             if current.phase == .healthy {
                 try state.commitHealthy(current)
                 return current
@@ -139,8 +165,8 @@ enum OTAReplacement {
                 try state.recordRecovery(pending)
             }
         }
-        finish(directory)
-        return pending.phase == .healthy
+        if finalize { try finish(directory) }
+        return pending.phase == .healthy || pending.phase == .committedCleanup
     }
 
     private static func baselineBytes(_ baseline: OTAPrivilegedStaging.Baseline) -> Data {
@@ -151,16 +177,17 @@ enum OTAReplacement {
         // A terminated coordinator may have left its installer child running.
         // That child owns shlock until it exits. Never recover concurrently.
         let deadline = ProcessInfo.processInfo.systemUptime + 90
+        let lease: UUID
         while true {
             do {
-                try EngineManager.acquireInstallationLock(allowPendingOTA: true)
+                lease = try EngineManager.acquireInstallationLock(allowPendingOTA: true)
                 break
             } catch {
                 guard ProcessInfo.processInfo.systemUptime < deadline else { throw error }
                 Thread.sleep(forTimeInterval: 0.5)
             }
         }
-        defer { EngineManager.releaseInstallationLock() }
+        defer { EngineManager.releaseInstallationLock(lease) }
         return try operation()
     }
 
@@ -220,11 +247,30 @@ enum OTAReplacement {
                                      environment: EngineManager.environment)
     }
 
-    private static func finish(_ directory: URL) {
-        try? FileManager.default.removeItem(atPath: plist)
-        try? FileManager.default.removeItem(at: directory)
-        _ = try? ProcessRunner.run("/bin/launchctl", ["bootout", "system/\(label)"], timeout: 15,
-                                   environment: EngineManager.environment)
+    private static func finish(_ directory: URL) throws {
+        let target = "system/\(label)"
+        func registration() throws -> Int32 {
+            try ProcessRunner.run("/bin/launchctl", ["print", target], timeout: 15,
+                                  environment: EngineManager.environment).exitCode
+        }
+        let status = try registration()
+        if status == 0 {
+            try ProcessRunner.runChecked("/bin/launchctl", ["bootout", target], timeout: 15,
+                                         environment: EngineManager.environment)
+        }
+        guard (status == 0 || status == 113), try registration() == 113 else {
+            throw HelperFailure("Could not confirm recovery watchdog deregistration. Recovery files retained.")
+        }
+        try removeIfPresent(URL(fileURLWithPath: plist))
+        try removeIfPresent(directory)
+        if let pending = try state.pending(), workspace(pending.id) == directory {
+            try state.completeCleanup(pending)
+        }
+    }
+
+    private static func removeIfPresent(_ url: URL) throws {
+        do { try FileManager.default.removeItem(at: url) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {}
     }
 
     private static func consoleUser() throws -> uid_t {
