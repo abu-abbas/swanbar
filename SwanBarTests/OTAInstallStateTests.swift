@@ -1,0 +1,33 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import SwanBarCore
+
+final class OTAInstallStateTests: XCTestCase {
+    func testPendingIsPersistentAndRecoveryDoesNotAdvanceFloor() throws {
+        let location = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: location, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: location) }
+        let state = OTAInstallState(directory: location, owner: geteuid())
+        let reopened = OTAInstallState(directory: location, owner: geteuid())
+        let first = try state.begin(build: 12, installedBuild: 10)
+        XCTAssertEqual(try reopened.pending(), first)
+        XCTAssertEqual(try reopened.floor(installedBuild: 10), 10)
+        XCTAssertThrowsError(try reopened.begin(build: 13, installedBuild: 10)) {
+            XCTAssertEqual($0 as? OTAInstallState.JournalError, .inProgress)
+        }
+        try reopened.commitHealthy(first)
+        XCTAssertEqual(try state.floor(installedBuild: 10), 12)
+        XCTAssertThrowsError(try state.begin(build: 12, installedBuild: 10)) {
+            XCTAssertEqual($0 as? OTAInstallState.JournalError, .staleBuild)
+        }
+        let next = try state.begin(build: 13, installedBuild: 12)
+        XCTAssertThrowsError(try state.recordRecovery(first)) {
+            XCTAssertEqual($0 as? OTAInstallState.JournalError, .wrongTransaction)
+        }
+        try reopened.recordRecovery(next)
+        XCTAssertEqual(try state.floor(installedBuild: 10), 12)
+        XCTAssertNil(try state.pending())
+    }
+}

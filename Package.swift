@@ -33,6 +33,7 @@ let package = Package(
                 "OTAApplication.swift",
                 "OTAReleaseTrust.swift",
                 "OTADownload.swift",
+                "OTAInstallState.swift",
             ]
         ),
         .executableTarget(
