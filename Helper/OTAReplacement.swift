@@ -36,6 +36,8 @@ enum OTAReplacement {
                 do {
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                             attributes: [.posixPermissions: 0o700])
+                    try baselineBytes(previous).write(to: directory.appendingPathComponent("predecessor"),
+                                                     options: .withoutOverwriting)
                     let resources = URL(fileURLWithPath: PrivilegedPaths.installedApp)
                         .appendingPathComponent("Contents/Resources/Install")
                     try FileManager.default.copyItem(at: resources.appendingPathComponent("install.sh"),
@@ -72,7 +74,7 @@ enum OTAReplacement {
                             finish(directory)
                         }
                     }
-                    catch let recovery { throw HelperFailure("Update failed: \(error)\nRecovery remains pending: \(recovery)") }
+                    catch let recovery { throw HelperFailure("Update failed: \(error)\nRecovery remains pending: \(recovery)\nRecovery files: \(directory.path)") }
                     throw error
                 }
             }
@@ -118,16 +120,27 @@ enum OTAReplacement {
         guard let pending else { return }
         let directory = workspace(pending.id)
         if pending.phase == .recovering {
-            if FileManager.default.fileExists(atPath: directory.appendingPathComponent("rollback-record").path) {
+            let saved = try Data(contentsOf: directory.appendingPathComponent("predecessor"))
+            let hasBackup = FileManager.default.fileExists(atPath: directory.appendingPathComponent("rollback-record").path)
+            if hasBackup {
                 try installer(pending, recovering: true, app: nil)
             }
             try withEngineLock {
-                _ = try OTAPrivilegedStaging.readInstalledRelease()
-                try checkEngine()
+                let restored = try OTAPrivilegedStaging.readInstalledRelease()
+                guard baselineBytes(restored) == saved else {
+                    throw HelperFailure("Recovery did not restore the exact preceding application identity.")
+                }
+                // Before the rollback record exists the installer has made no
+                // replacements. A foreign VPN can safely keep using its ports.
+                if hasBackup { try checkEngine() }
                 try state.recordRecovery(pending)
             }
         }
         finish(directory)
+    }
+
+    private static func baselineBytes(_ baseline: OTAPrivilegedStaging.Baseline) -> Data {
+        Data("\(baseline.build)\n\(baseline.version)\n\(baseline.cdhash)\n".utf8)
     }
 
     private static func withEngineLock<T>(_ operation: () throws -> T) throws -> T {
@@ -187,6 +200,7 @@ enum OTAReplacement {
     private static func installRecoveryJob(_ directory: URL, id: UUID) throws {
         let config: [String: Any] = [
             "Label": label, "RunAtLoad": true,
+            "StandardErrorPath": directory.appendingPathComponent("recovery.log").path,
             "ProgramArguments": [directory.appendingPathComponent("recovery-helper").path, "--ota-watch", id.uuidString]
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: config, format: .xml, options: 0)

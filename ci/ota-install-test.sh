@@ -11,6 +11,7 @@ privileged="/Library/PrivilegedHelperTools/$label.helper"
 app_bin="$installed/Contents/MacOS/SwanBar"
 journal=/Library/SwanBar/updates/ota-journal.plist
 cleanup() {
+  if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
   sudo launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -68,6 +69,17 @@ release() {
 }
 baseline() { sudo sed -n '1p' /Library/SwanBar/config/installed-release; }
 attempt() { sudo "$privileged" --ota-install "$1"; }
+stop_fixture_app() {
+  # The CI harness invokes the coordinator directly, so it owns the GUI instance
+  # that the old application normally terminates after a successful update.
+  pkill -TERM -x SwanBar || true
+  for i in {1..40}; do
+    if ! pgrep -x SwanBar >/dev/null; then return; fi
+    sleep 0.25
+  done
+  echo "The fixture SwanBar process did not stop." >&2
+  return 1
+}
 
 stage_app "$work/old/SwanBar.app" 1.0.0 100
 stage_app "$work/new/SwanBar.app" 1.0.1 101
@@ -103,7 +115,7 @@ if ! attempt "$work/request"; then
 fi
 test "$(baseline)" = 101
 test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
-pkill -TERM -x SwanBar || true
+stop_fixture_app
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 "$app_bin" --engine-status
 
@@ -134,18 +146,24 @@ grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engi
 test "$(baseline)" = 101
 "$app_bin" --helper-self-test
 
-# This valid GUI application opens but intentionally never sends the startup
-# acknowledgement. It exits itself when the test is done with the window.
-mkdir "$work/unconfirmed"
-stage_app "$work/unconfirmed/SwanBar.app" 1.0.4 104
-cat > "$work/unconfirmed.swift" <<'SWIFT'
-import AppKit
-DispatchQueue.main.asyncAfter(deadline: .now() + 20) { NSApplication.shared.terminate(nil) }
-NSApplication.shared.run()
-SWIFT
-xcrun swiftc "$work/unconfirmed.swift" -o "$work/unconfirmed/SwanBar.app/Contents/MacOS/SwanBar"
-codesign --force --sign - --options runtime "$work/unconfirmed/SwanBar.app"
-release "$work/unconfirmed/SwanBar.app" 1.0.4 104 "$work/unconfirmed-request"
+# The helper can be registered in launchd without answering XPC. A signed
+# candidate with that behavior must never be considered healthy.
+mkdir "$work/bad-helper"
+stage_app "$work/bad-helper/SwanBar.app" 1.0.5 105
+faulty_helper="$work/bad-helper/SwanBar.app/Contents/Library/LaunchServices/$label.helper"
+xcrun swiftc "$work/fail.swift" -o "$faulty_helper"
+codesign --force --sign - --identifier "$label.helper" --options runtime "$faulty_helper"
+codesign --force --sign - --options runtime "$work/bad-helper/SwanBar.app"
+release "$work/bad-helper/SwanBar.app" 1.0.5 105 "$work/helper-request"
+if attempt "$work/helper-request" > "$work/failed-helper" 2>&1; then exit 1; fi
+grep -F "did not confirm successful startup and engine health" "$work/failed-helper"
+test "$(baseline)" = 101
+sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+"$app_bin" --helper-self-test
+
+mkdir "$work/interruption"
+stage_app "$work/interruption/SwanBar.app" 1.0.4 104
+release "$work/interruption/SwanBar.app" 1.0.4 104 "$work/interruption-request"
 
 pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
 await_phase() {
@@ -154,6 +172,7 @@ await_phase() {
     sleep 0.25
   done
   echo "Timed out waiting for transaction phase $1" >&2
+  sudo plutil -p "$journal" || true
   return 1
 }
 await_restoration() {
@@ -163,19 +182,47 @@ await_restoration() {
     sleep 0.25
   done
   echo "Interrupted OTA was not restored" >&2
+  sudo launchctl print "system/$label.ota-recovery" 2>/dev/null || true
+  local id
+  id="$(sudo plutil -extract pending.id raw -o - "$journal" 2>/dev/null || true)"
+  if [[ "$id" =~ ^[0-9A-F-]{36}$ ]]; then
+    sudo cat "/Library/SwanBar/updates/ota-$id/recovery.log" 2>/dev/null || true
+  fi
   return 1
 }
 
 # Drive an actual replacement and kill the root coordinator while the app
 # has not acknowledged startup. Its independent launchd watchdog must restore.
 start_interruption() {
+  coordinator_pid=""
   rm -f "$work/pid"
   sudo /bin/bash -c 'echo "$$" > "$1"; exec "$2" --ota-install "$3"' _ \
-    "$work/pid" "$privileged" "$work/unconfirmed-request" > "$work/interrupted" 2>&1 &
+    "$work/pid" "$privileged" "$work/interruption-request" > "$work/interrupted" 2>&1 &
   launch_pid=$!
-  await_phase awaitingHealth
+  local id=""
+  for i in {1..150}; do
+    id="$(sudo plutil -extract pending.id raw -o - "$journal" 2>/dev/null || true)"
+    if [[ "$id" =~ ^[0-9A-F-]{36}$ ]] &&
+       sudo test -f "/Library/SwanBar/updates/ota-$id/rollback-record"; then
+      coordinator_pid="$(sudo cat "$work/pid")"
+      sudo kill -STOP "$coordinator_pid"
+      break
+    fi
+    if ! kill -0 "$launch_pid" 2>/dev/null; then break; fi
+    sleep 0.2
+  done
+  if ! [ "${coordinator_pid:-}" ] || ! sudo kill -0 "$coordinator_pid"; then
+    cat "$work/interrupted"
+    echo "The OTA installer did not persist its recovery record." >&2
+    return 1
+  fi
+  # The child owns the install lock independently of the paused process.
+  for i in {1..150}; do
+    if [ ! -e "/var/run/$label.install.lock" ] && [ "$(baseline)" = 104 ]; then break; fi
+    sleep 0.2
+  done
   test "$(baseline)" = 104
-  coordinator_pid="$(cat "$work/pid")"
+  test "$(pending_phase)" = replacing
   if attempt "$work/bad-request" > "$work/concurrent-refused" 2>&1; then
     echo "A second OTA coordinator entered the pending transaction." >&2
     exit 1
@@ -190,7 +237,9 @@ start_interruption() {
 start_interruption
 sudo kill -KILL "$coordinator_pid"
 wait "$launch_pid" || true
+coordinator_pid=""
 await_restoration
+stop_fixture_app
 echo "The independent watchdog restored an interrupted update."
 
 # Unload the watchdog while the coordinator is alive, then start a new
@@ -207,6 +256,7 @@ sudo cp -p "$backup/$charon_plist" "$work/prior-charon.plist"
 printf 'bad plist fixture\n' | sudo tee "$backup/$charon_plist" >/dev/null
 sudo kill -KILL "$coordinator_pid"
 wait "$launch_pid" || true
+coordinator_pid=""
 sudo launchctl bootstrap system "$recovery_job"
 await_phase recovering
 for i in {1..100}; do
@@ -220,5 +270,6 @@ sudo cp -p "$work/prior-charon.plist" "$backup/$charon_plist"
 sudo launchctl bootout "system/$label.ota-recovery"
 sudo launchctl bootstrap system "$recovery_job"
 await_restoration
+stop_fixture_app
 "$app_bin" --helper-self-test
 echo "OTA launchd recovery kept backups on failure and completed on retry."
