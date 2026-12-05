@@ -294,6 +294,26 @@ test_recovery() {
   stop_fixture_app
   "$app_bin" --helper-self-test
   echo "OTA launchd recovery kept backups on failure and completed on retry."
+
+  # Restart after bootout succeeded but before either the assets or journal
+  # were removed. The regular helper must finish the durable terminal state.
+  cleanup_id="$(uuidgen)"
+  cleanup_dir="/Library/SwanBar/updates/ota-$cleanup_id"
+  sudo install -d -m 700 "$cleanup_dir"
+  sudo touch "$cleanup_dir/retained-backup"
+  sudo /bin/bash -c '
+    /usr/libexec/PlistBuddy -c "Add :pending dict" "$1"
+    /usr/libexec/PlistBuddy -c "Add :pending:id string $2" "$1"
+    /usr/libexec/PlistBuddy -c "Add :pending:build integer 101" "$1"
+    /usr/libexec/PlistBuddy -c "Add :pending:phase string committedCleanup" "$1"
+  ' _ "$journal" "$cleanup_id"
+  sudo chmod 600 "$journal"
+  sudo test -f "$cleanup_dir/retained-backup"
+  bounded sudo -n launchctl kickstart -k "system/$label.helper"
+  await_restoration
+  sudo test ! -e "$cleanup_dir"
+  sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+  echo "The normal helper resumed committed cleanup after confirmed deregistration."
 }
 
 case "$scenario" in

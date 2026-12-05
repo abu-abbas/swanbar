@@ -211,7 +211,8 @@ enum OTAReplacement {
     }
 
     private static func workspace(_ id: UUID) -> URL {
-        URL(fileURLWithPath: PrivilegedPaths.updates).appendingPathComponent("ota-\(id.uuidString)")
+        URL(fileURLWithPath: PrivilegedPaths.updates, isDirectory: true)
+            .appendingPathComponent("ota-\(id.uuidString)", isDirectory: true)
     }
 
     private static func exclusively(wait: Bool, _ operation: () throws -> Void) throws {
