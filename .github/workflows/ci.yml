@@ -255,6 +255,11 @@ jobs:
           path: build/engine
       - name: Build, bundle and sign
         run: tools/build-app.sh build/engine build/app
+      - name: Build OTA package and compile release signer
+        run: |
+          python3 tools/pack-ota.py build/app/SwanBar.app build/SwanBar-ci-ota.zip
+          xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift \
+            SwanBar/OTAReleaseTrust.swift tools/SignOTA.swift -o build/sign-ota
       - name: Zip
         run: ditto -c -k --keepParent build/app/SwanBar.app build/SwanBar.app.zip
       - uses: actions/upload-artifact@v4

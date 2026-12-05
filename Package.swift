@@ -30,6 +30,8 @@ let package = Package(
                 "LegacyStrongSwan.swift",
                 "OTARelease.swift",
                 "OTAArchive.swift",
+                "OTAApplication.swift",
+                "OTAReleaseTrust.swift",
             ]
         ),
         .executableTarget(
