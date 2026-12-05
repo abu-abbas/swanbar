@@ -13,6 +13,10 @@ final class OTAArchiveTests: XCTestCase {
             try OTAArchive.extract(archive, into: destination)
             let plist = destination.appendingPathComponent("SwanBar.app/Contents/Info.plist")
             XCTAssertEqual(try String(contentsOf: plist, encoding: .utf8), "fixture")
+            let directory = try FileManager.default.attributesOfItem(atPath: plist.deletingLastPathComponent().path)
+            let file = try FileManager.default.attributesOfItem(atPath: plist.path)
+            XCTAssertEqual(directory[.posixPermissions] as? Int, 0o755)
+            XCTAssertEqual(file[.posixPermissions] as? Int, 0o644)
         }
     }
 

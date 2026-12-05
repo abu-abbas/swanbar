@@ -24,15 +24,25 @@ public nonisolated enum OTAArchive {
             throw ArchiveError.unsafeDestination
         }
         let entries = try readIndex(file)
+        var created: Set<String> = []
         for entry in entries {
             let destination = directory.appendingPathComponent(entry.path)
-            try FileManager.default.createDirectory(
-                at: destination.deletingLastPathComponent(), withIntermediateDirectories: true
-            )
+            // A privileged caller may use umask 077. The outer staging directory
+            // stays private, while the app's sealed tree must be launchable once moved.
+            var parent = directory
+            for component in entry.path.split(separator: "/").dropLast() {
+                parent.appendPathComponent(String(component), isDirectory: true)
+                if created.insert(parent.path).inserted {
+                    guard mkdir(parent.path, 0o755) == 0, chmod(parent.path, 0o755) == 0 else {
+                        throw ArchiveError.unsafeDestination
+                    }
+                }
+            }
             let descriptor = open(destination.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, entry.mode)
             guard descriptor >= 0 else { throw ArchiveError.unsafeDestination }
             let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             defer { try? output.close() }
+            guard fchmod(descriptor, entry.mode) == 0 else { throw ArchiveError.unsafeDestination }
             try file.seek(toOffset: entry.dataOffset)
             var remaining = Int(entry.size)
             while remaining > 0 {
