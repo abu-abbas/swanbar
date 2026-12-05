@@ -283,9 +283,21 @@ enum OTAReplacement {
             }
             try EngineManager.verify()
             let versions = URL(fileURLWithPath: PrivilegedPaths.engineVersions, isDirectory: true)
-            for old in try FileManager.default.contentsOfDirectory(at: versions, includingPropertiesForKeys: nil)
-                where old.lastPathComponent != expected {
-                try removeIfPresent(old)
+            let obsolete = try FileManager.default.contentsOfDirectory(at: versions, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent != expected }
+            guard !obsolete.isEmpty else { return }
+            let retired = workspace(pending.id).appendingPathComponent("retired-engines", isDirectory: true)
+            if !FileManager.default.fileExists(atPath: retired.path) {
+                try FileManager.default.createDirectory(at: retired, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+            }
+            // Retire complete trees by same-volume rename. A process killed
+            // during later deletion leaves no partial tree in engine/versions.
+            for old in obsolete {
+                let destination = retired.appendingPathComponent(old.lastPathComponent)
+                guard rename(old.path, destination.path) == 0 else {
+                    throw HelperFailure("Could not retire obsolete engine \(old.lastPathComponent).")
+                }
             }
         }
     }

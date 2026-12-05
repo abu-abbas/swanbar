@@ -132,8 +132,10 @@ fi
 test "$(baseline)" = 101
 test "$(readlink "$engine_root/current")" = "versions/$original_id"
 sudo test ! -e "$engine_root/versions/$alternate_id"
+expected_engine_directory="$(stat -f '%d:%i' "$engine_root/versions/$original_id")"
 expected_engine="$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')"
 assert_restored_engine() {
+  test "$(stat -f '%d:%i' "$engine_root/versions/$original_id")" = "$expected_engine_directory"
   test "$(readlink "$engine_root/current")" = "versions/$original_id"
   test "$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')" = "$expected_engine"
   test "$(cat "$engine_root/current/share/engine-id")" = "$original_id"
@@ -252,7 +254,8 @@ test_recovery() {
     for i in {1..150}; do
       id="$(sudo plutil -extract pending.id raw -o - "$journal" 2>/dev/null || true)"
       if [[ "$id" =~ ^[0-9A-F-]{36}$ ]] &&
-         sudo test -f "/Library/SwanBar/updates/ota-$id/rollback-record"; then
+         sudo test -f "/Library/SwanBar/updates/ota-$id/rollback-record" &&
+         [ "$(readlink "$engine_root/current")" = "versions/$alternate_id" ]; then
         coordinator_pid="$(sudo cat "$work/pid")"
         sudo test -x "$engine_root/versions/$original_id/libexec/ipsec/charon"
         echo "Durable rollback record and predecessor engine visible for $id"
