@@ -74,6 +74,9 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
     private func exitIfIdle() {
         idleTimer = nil
         guard clients == 0 else { return }
+        // The installer owns engine and resolver state while replacing the app.
+        // Idle shutdown can exit without mutating that state.
+        guard (try? EngineManager.acquireInstallationLock()) != nil else { exit(0) }
         if EngineManager.isCharonRunning(), !isEstablished(nil) {
             _ = try? EngineManager.stopCharon()
             _ = splitDNS.removeAll()
@@ -81,6 +84,7 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
         if !EngineManager.isCharonRunning() {
             SecretFile.remove(atPath: PrivilegedPaths.connectionConfig)
         }
+        EngineManager.releaseInstallationLock()
         exit(0)
     }
 
@@ -209,6 +213,11 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func applySplitDNS(domains: [String], servers: [String], reply: @escaping ([String]) -> Void) {
         queue.async {
+            guard (try? EngineManager.acquireInstallationLock()) != nil else {
+                reply(domains)
+                return
+            }
+            defer { EngineManager.releaseInstallationLock() }
             guard self.ensureResolverDirectory() else {
                 reply(domains)
                 return
@@ -219,12 +228,22 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func removeSplitDNS(reply: @escaping ([String]) -> Void) {
         queue.async {
+            guard (try? EngineManager.acquireInstallationLock()) != nil else {
+                reply(["SwanBar setup is already in progress."])
+                return
+            }
+            defer { EngineManager.releaseInstallationLock() }
             reply(self.splitDNS.removeAll())
         }
     }
 
     func cleanUpStaleState(connectionName: String, reply: @escaping (String?) -> Void) {
         queue.async {
+            guard (try? EngineManager.acquireInstallationLock()) != nil else {
+                reply("SwanBar setup is already in progress.")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock() }
             guard self.isValidConnectionName(connectionName) else {
                 reply("Invalid connection name")
                 return
