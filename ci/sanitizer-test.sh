@@ -28,6 +28,12 @@ gateway_inner=10.199.0.53
 status_url="http://$gateway_host:8080/cgi-bin/status"
 traffic_url="http://$gateway_inner:8080/proof"
 rekey_peer="${SWANBAR_CI_REKEY_PEER:-client}"
+esp_transport="${SWANBAR_CI_ESP_TRANSPORT:-native}"
+case "$esp_transport" in
+  native) encap=no; child_mode=TUNNEL ;;
+  natt) encap=yes; child_mode=TUNNEL-in-UDP ;;
+  *) echo "::error::Unknown CI ESP transport: $esp_transport"; exit 1 ;;
+esac
 guest_args='console=ttyAMA0 rdinit=/init panic=-1 ipv6.disable=1'
 case "$rekey_peer" in
   client) ;;
@@ -240,6 +246,7 @@ connections {
   ci {
     version = 1
     aggressive = yes
+    encap = $encap
     proposals = aes256-sha256-modp2048
     rekey_time = 3600s
     remote_addrs = $gateway_host
@@ -313,7 +320,15 @@ expect() {
 }
 
 installed_child() {
-  awk '$1 == "net:" && $3 == "reqid" && /, INSTALLED, / { sub(/,$/, "", $2); print $2 }'
+  local old="$1"
+  awk -v mode="$child_mode" -v old="$old," '
+    $1 == "net:" && $3 == "reqid" && $2 != old && index($0, ", INSTALLED, " mode ", ") {
+      id = $2
+      sub(/,$/, "", id)
+      print id
+      exit
+    }
+  '
 }
 
 # swanctl reports cumulative kernel counters on each child. Match the specific
@@ -336,8 +351,8 @@ read_children() {
   local old_client="${1:-}" old_gateway="${2:-}" client_sas gateway_sas
   client_sas="$(client_swanctl --list-sas --ike ci)" || return 1
   gateway_sas="$(gateway_status)" || return 1
-  client_child="$(installed_child <<< "$client_sas" | awk -v old="$old_client" '$0 != old { id = $0 } END { print id }')"
-  gateway_child="$(installed_child <<< "$gateway_sas" | awk -v old="$old_gateway" '$0 != old { id = $0 } END { print id }')"
+  client_child="$(installed_child "$old_client" <<< "$client_sas")"
+  gateway_child="$(installed_child "$old_gateway" <<< "$gateway_sas")"
   [ -n "$client_child" ] && [ -n "$gateway_child" ]
 }
 
@@ -406,6 +421,8 @@ diagnose_network_state() {
   if [ "${pre_rekey_esp+x}" ]; then
     printf 'macOS ESP statistics before rekey:\n%s\nCurrent macOS ESP statistics:\n' "$pre_rekey_esp"
     netstat -s -p ipsec || true
+    printf 'VM bridge counters before rekey:\n%s\nCurrent VM bridge counters:\n' "${pre_rekey_bridge:-}"
+    netstat -I "$gateway_interface" -b -d || true
   fi
 }
 
@@ -473,11 +490,13 @@ expect "failed authentication left both endpoints clean" wait_until 20 endpoints
 echo "::endgroup::"
 
 echo "::group::Connect, pass traffic, rekey, pass traffic and disconnect (x3)"
-echo "VICI rekey initiator: $rekey_peer"
+echo "VICI rekey initiator: $rekey_peer; expected ESP transport: $esp_transport"
 gateway_interface="$(route -n get "$gateway_host" | awk '$1 == "interface:" { print $2 }')"
 # Capture only ESP metadata on the VM link. No IPsec keys or payload dumps.
+# On UDP/4500, exclude NAT keepalives and the zero marker for IKE messages.
+capture_filter="host $gateway_host and (ip proto 50 or (udp port 4500 and udp[4:2] >= 16 and udp[8:4] != 0))"
 sudo /bin/sh -c 'echo "$$" > "$1"; shift; exec /usr/sbin/tcpdump "$@"' sh "$esp_pidfile" \
-  -l -nn -i "$gateway_interface" -s 96 "ip proto 50 and host $gateway_host" > "$work/esp.log" 2>&1 &
+  -l -nn -i "$gateway_interface" -s 96 "$capture_filter" > "$work/esp.log" 2>&1 &
 esp_launcher=$!
 client_swanctl --load-all --clear --noprompt --file "$work/client.swanctl.conf"
 for round in 1 2 3; do
@@ -487,13 +506,18 @@ for round in 1 2 3; do
   expect "round $round: IKE SA established" grep -q ESTABLISHED <<< "$sas"
   vip="$(sed -nE 's/.*\[(10\.99\.0\.[0-9]+)\]$/\1/p' <<< "$sas")"
   expect "round $round: virtual IP from mode config" test -n "$vip"
-  expect "round $round: both CHILD_SAs installed" wait_until 20 read_children
+  expect "round $round: both CHILD_SAs installed with $esp_transport transport" wait_until 20 read_children
   expect "round $round: HTTP increased counters on both CHILD_SAs" tunnel_traffic "$vip"
   old_client="$client_child"
   old_gateway="$gateway_child"
   pre_rekey_esp="$(netstat -s -p ipsec 2>&1 || true)"
+  pre_rekey_bridge="$(netstat -I "$gateway_interface" -b -d 2>&1 || true)"
   expect "round $round: $rekey_peer requested CHILD_SA rekey through VICI" request_rekey
-  expect "round $round: both replaced their CHILD_SA" wait_until 20 read_children "$old_client" "$old_gateway"
+  expect "round $round: both replaced their CHILD_SA with $esp_transport transport" wait_until 20 read_children "$old_client" "$old_gateway"
+  echo "macOS SAD/SPD after rekey (selectors and SA identifiers only):"
+  mac_ipsec_snapshot
+  client_swanctl --list-sas --ike ci
+  gateway_status
   expect "round $round: HTTP increased counters on both replacement CHILD_SAs" tunnel_traffic "$vip"
   expect "round $round: terminate" client_swanctl --terminate --ike ci --timeout 20
   expect "round $round: both SAD/SPD baselines and macOS network state restored" wait_until 30 endpoints_clean

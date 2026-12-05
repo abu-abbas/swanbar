@@ -220,6 +220,14 @@ jobs:
       SWANBAR_CI_REKEY_PEER: gateway
     steps: *vpn-data-plane-steps
 
+  vpn-natt:
+    name: Diagnostic VPN data plane (UDP-encapsulated ESP)
+    needs: [engine, vpn-gateway]
+    runs-on: xcode-27
+    env:
+      SWANBAR_CI_ESP_TRANSPORT: natt
+    steps: *vpn-data-plane-steps
+
   app:
     name: App with helper and engine
     needs: engine
