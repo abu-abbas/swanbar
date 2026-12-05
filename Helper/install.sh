@@ -433,7 +433,8 @@ mv "$engine" "$engine_dest"
 ln -s "versions/$engine_id" "$root/engine/current.new"
 mv -fh "$root/engine/current.new" "$root/engine/current"
 
-ensure_directory /Library/PrivilegedHelperTools system
+mkdir -p /Library/PrivilegedHelperTools
+check_directory /Library/PrivilegedHelperTools system
 mv -fh "$staged_jobs/$helper_label" "$helper_dest"
 for plist in "$helper_label" "$charon_label"; do
   mv -fh "$staged_jobs/$plist.plist" "/Library/LaunchDaemons/$plist.plist"
@@ -454,6 +455,12 @@ mv -f "$root/config/trusted-client.new" "$root/config/trusted-client"
 chmod -RN "$root" 2>/dev/null || true
 
 check_permissions || die "the installed files have the wrong owner or permissions"
+for path in "$helper_dest" "/Library/LaunchDaemons/$helper_label.plist" \
+            "/Library/LaunchDaemons/$charon_label.plist" "$engine_dest/libexec/ipsec/charon"; do
+  [ -f "$path" ] && [ ! -L "$path" ] || die "the installed launch target is missing or invalid: $path"
+  attrs="$(xattr -s "$path")" || die "could not check installed extended attributes on $path"
+  if grep -Fxq com.apple.quarantine <<< "$attrs"; then die "quarantine remained on installed launch target $path"; fi
+done
 for job in "$charon_label" "$helper_label"; do
   plist="/Library/LaunchDaemons/$job.plist"
   if launchctl bootstrap system "$plist"; then continue; else bootstrap_status=$?; fi
