@@ -371,6 +371,7 @@ for plist in "$helper_label" "$charon_label"; do
   fi
 done
 if [ -e "$root/config/trusted-client" ]; then cp -p "$root/config/trusted-client" "$backup/trusted-client"; fi
+if [ -e "$root/config/installed-build" ]; then cp -p "$root/config/installed-build" "$backup/installed-build"; fi
 
 restore() {
   local saved="$1" destination="$2" copy="$stage/restoring"
@@ -429,6 +430,7 @@ rollback() {
   restore "$backup/$helper_label.plist" "/Library/LaunchDaemons/$helper_label.plist" || return 1
   restore "$backup/$charon_label.plist" "/Library/LaunchDaemons/$charon_label.plist" || return 1
   restore "$backup/trusted-client" "$root/config/trusted-client" || return 1
+  restore "$backup/installed-build" "$root/config/installed-build" || return 1
   if [ -e "$backup/previous.app" ] || [ -L "$backup/previous.app" ]; then
     rm -rf "$apps_dest" || return 1
     restore "$backup/previous.app" "$apps_dest" || return 1
@@ -517,6 +519,7 @@ done
 if [ -e "$apps_dest" ] || [ -L "$apps_dest" ]; then
   mv "$apps_dest" "$backup/previous.app"
 fi
+build="$(plist_value CFBundleVersion 2>/dev/null || true)"
 mv "$app" "$apps_dest"
 installed_app=1
 
@@ -524,6 +527,16 @@ printf '%s\n' "$cdhash" > "$root/config/trusted-client.new"
 chown root:wheel "$root/config/trusted-client.new"
 chmod 644 "$root/config/trusted-client.new"
 mv -f "$root/config/trusted-client.new" "$root/config/trusted-client"
+if [[ "$build" =~ ^[1-9][0-9]{0,17}$ ]]; then
+  printf '%s\n' "$build" > "$stage/installed-build"
+  chmod 600 "$stage/installed-build"
+  mv -fh "$stage/installed-build" "$root/config/installed-build"
+else
+  # Old/manual builds may use a noninteger version. Keep setup working while
+  # requiring a supported signed baseline before accepting an OTA update.
+  rm -f "$root/config/installed-build"
+fi
+
 chmod -RN "$root" 2>/dev/null || true
 
 check_permissions || die "the installed files have the wrong owner or permissions"
