@@ -4,7 +4,7 @@ name: Release
 # bumped automatically from the latest v* tag (patch by default; pick minor or major when
 # needed), and the build number is the number of commits on main, so it always goes up.
 # The first release uses MARKETING_VERSION from the Xcode project (1.0 -> v1.0.0).
-# It builds SwanBar, packages it as a .dmg, tags that commit and publishes a GitHub release.
+# It prepares verified DMG and OTA assets for a maintainer to publish manually.
 # Tests aren't run again here: the commit on main already passed CI in its pull request.
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ on:
           - major
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -59,6 +59,17 @@ jobs:
             echo "::error::SwanBar needs the macOS 27 SDK (Xcode 27), but this runner only has $sdk."
             exit 1
           fi
+
+      - name: Compile OTA signer
+        run: |
+          mkdir -p build
+          xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift \
+            SwanBar/OTAReleaseTrust.swift tools/SignOTA.swift -o build/sign-ota
+
+      - name: Verify production OTA signing key
+        env:
+          SWANBAR_OTA_SIGNING_KEY: ${{ secrets.SWANBAR_OTA_SIGNING_KEY }}
+        run: build/sign-ota --check-key
 
       - name: Work out version and build number
         id: version
@@ -129,35 +140,26 @@ jobs:
           cp build/engine/strongswan-*.tar.bz2 build/engine/openssl-*.tar.gz build/release/
           echo "id=$(cat build/engine/engine-id)" >> "$GITHUB_OUTPUT"
 
+      - name: Prepare signed OTA assets
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          SWANBAR_OTA_SIGNING_KEY: ${{ secrets.SWANBAR_OTA_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          app="build/app/SwanBar.app"
+          archive="build/release/SwanBar-$VERSION-ota.zip"
+          codesign --verify --deep --strict "$app"
+          python3 tools/pack-ota.py "$app" "$archive"
+          printf '%s\n' "SwanBar $VERSION (build $BUILD_NUMBER)" > build/ota-release-notes.txt
+          build/sign-ota "$VERSION" "$BUILD_NUMBER" "$archive" build/release build/ota-release-notes.txt
+          (cd build/release && shasum -a 256 "SwanBar-$VERSION-ota.zip" > "SwanBar-$VERSION-ota.zip.sha256")
+
       - uses: actions/upload-artifact@v4
         with:
           name: SwanBar-${{ steps.version.outputs.version }}
+          if-no-files-found: error
           path: |
             ${{ steps.dmg.outputs.path }}
             ${{ steps.dmg.outputs.path }}.sha256
             build/release/*
-
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: v${{ steps.version.outputs.version }}
-          BUILD: ${{ steps.version.outputs.build }}
-          DMG: ${{ steps.dmg.outputs.path }}
-          ENGINE_ID: ${{ steps.engine.outputs.id }}
-        run: |
-          # Release notes are written automatically from the pull requests merged since the
-          # last release (grouped by .github/release.yml), with the build and checksum on top.
-          {
-            echo "Build $BUILD"
-            echo
-            echo "SHA-256: \`$(cut -d ' ' -f 1 "$DMG.sha256")\`"
-            echo
-            echo "VPN engine: $ENGINE_ID (engine.tar.gz SHA-256 \`$(cut -d ' ' -f 1 build/release/engine.tar.gz.sha256)\`)."
-            echo "strongSwan is GPL-2.0-or-later; its source and OpenSSL's are attached, and engine/build.sh at this tag builds them."
-          } > notes-header.md
-          gh release create "$TAG" "$DMG" "$DMG.sha256" build/release/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "SwanBar $TAG" \
-            --notes-file notes-header.md \
-            --generate-notes

@@ -49,21 +49,51 @@ say() { echo "SwanBar install: $*"; }
 die() { echo "SwanBar install: $*" >&2; exit 1; }
 
 allow_disconnect=0
+ota_id=""
+recover=0
 src=""
 for arg in "$@"; do
   case "$arg" in
     --allow-disconnect) allow_disconnect=1 ;;
+    --ota-install=*) ota_id="${arg#*=}" ;;
+    --ota-recover=*) ota_id="${arg#*=}"; recover=1 ;;
     -*) die "unknown option $arg" ;;
     *) [ -z "$src" ] || die "usage: install.sh [--allow-disconnect] /path/to/SwanBar.app"; src="${arg%/}" ;;
   esac
 done
 [ "$(id -u)" -eq 0 ] || die "must run as root"
-[ -n "$src" ] || die "usage: install.sh [--allow-disconnect] /path/to/SwanBar.app"
-[ -d "$src/Contents" ] && [ ! -L "$src" ] || die "$src isn't an app bundle"
+if [ -n "$ota_id" ]; then
+  [[ "$ota_id" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]] \
+    || die "invalid OTA transaction id"
+  [ "$allow_disconnect" -eq 0 ] || die "OTA does not disconnect a VPN"
+fi
+if [ "$recover" -eq 0 ]; then
+  [ -d "$src/Contents" ] && [ ! -L "$src" ] || die "$src isn't an app bundle"
+fi
+shlock -f "$lock" -p $$ || die "another SwanBar install or VPN operation is running"
+lock_identity="$(stat -f '%d:%i' "$lock")"
+release_owned_lock() {
+  local identity owner
+  identity="$(stat -f '%d:%i' "$lock" 2>/dev/null)" || return 0
+  owner="$(tr -d '[:space:]' < "$lock")" || return 0
+  if [ "$identity" = "$lock_identity" ] && [ "$owner" = "$$" ]; then rm -f "$lock"; fi
+}
 
-# One install at a time. shlock clears a lock left by a process that no longer exists.
-shlock -f "$lock" -p $$ || die "another SwanBar install is running"
-
+# Read only under the shared lock. No standalone setup may overwrite a
+# pending transaction's install or invalidate its saved recovery files.
+journal="$root/updates/ota-journal.plist"
+pending=""
+if [ -e "$journal" ]; then
+  if ! plutil -lint "$journal" >/dev/null 2>&1; then
+    release_owned_lock
+    die "OTA journal is unreadable"
+  fi
+  pending="$(plutil -extract pending.id raw -o - "$journal" 2>/dev/null || true)"
+fi
+if [ "$pending" != "$ota_id" ]; then
+  release_owned_lock
+  die "another OTA update is awaiting verification or recovery"
+fi
 committing=0
 installed_app=0
 stage=""
@@ -71,15 +101,19 @@ on_exit() {
   local status=$?
   trap - EXIT
   if [ "$committing" -eq 1 ] && [ "$status" -ne 0 ]; then
-    if ! rollback; then
+    if [ -n "$ota_id" ]; then
+      echo "SwanBar install: OTA coordinator retains recovery files in $stage" >&2
+    elif ! rollback; then
       echo "SwanBar install: rollback failed. Recovery backups are in $stage/backup" >&2
       echo "SwanBar install: keep the backups and share this output with support before retrying setup." >&2
       stage=""
       status=5
     fi
   fi
-  [ -n "$stage" ] && rm -rf "$stage"
-  rm -f "$lock"
+  if [ -z "$ota_id" ]; then
+    [ -n "$stage" ] && rm -rf "$stage"
+  fi
+  release_owned_lock
   exit "$status"
 }
 trap on_exit EXIT
@@ -215,6 +249,85 @@ clear_staged_quarantine() {
   fi
 }
 
+restore() {
+  local saved="$1" destination="$2" copy="$stage/restoring"
+  # Keep the original backup in place until recovery is verified, including launchd.
+  if [ -e "$saved" ] || [ -L "$saved" ]; then
+    if cp -pPR "$saved" "$copy" && mv -fh "$copy" "$destination"; then return 0; fi
+  else
+    if rm -f "$destination"; then return 0; fi
+  fi
+  echo "SwanBar install: could not restore $destination (backup path: $saved)" >&2
+  return 1
+}
+
+restore_job() {
+  local job="$1" plist="/Library/LaunchDaemons/$1.plist" status
+  case " $previous_jobs " in
+    *" $job "*)
+      if launchctl bootstrap system "$plist"; then
+        if job_registration "$job"; then return 0; fi
+        echo "SwanBar install: system/$job is not registered after restoring $plist" >&2
+      else
+        status=$?
+        echo "SwanBar install: rollback bootstrap failed for $plist (exit $status)" >&2
+      fi
+      ;;
+    *)
+      if job_registration "$job"; then
+        echo "SwanBar install: system/$job is registered but was absent before setup" >&2
+      else
+        [ "$?" -eq 1 ] && return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+rollback() {
+  local failed=0
+  say "rolling back to the previous install"
+  unload_job "$charon_label" || failed=1
+  unload_job "$helper_label" || failed=1
+  [ "$failed" -eq 0 ] || return 1
+  if [ -d "$backup/engine" ]; then
+    rm -rf "$engine_dest" || return 1
+    restore "$backup/engine" "$engine_dest" || return 1
+  elif [ ! -d "$engine" ]; then
+    # A successful same-volume rename consumes the staged engine.
+    rm -rf "$engine_dest" || return 1
+  fi
+  if [ -n "$prev_current" ]; then
+    ln -sfh "$prev_current" "$root/engine/current" || return 1
+  else
+    rm -f "$root/engine/current" || return 1
+  fi
+  restore "$backup/helper" "$helper_dest" || return 1
+  restore "$backup/$helper_label.plist" "/Library/LaunchDaemons/$helper_label.plist" || return 1
+  restore "$backup/$charon_label.plist" "/Library/LaunchDaemons/$charon_label.plist" || return 1
+  restore "$backup/trusted-client" "$root/config/trusted-client" || return 1
+  restore "$backup/installed-release" "$root/config/installed-release" || return 1
+  if [ -e "$backup/previous.app" ] || [ -L "$backup/previous.app" ]; then
+    rm -rf "$apps_dest" || return 1
+    restore "$backup/previous.app" "$apps_dest" || return 1
+  elif [ "$installed_app" -eq 1 ]; then
+    rm -rf "$apps_dest" || return 1
+  fi
+  if [ -n "$resolver_mode" ] && [ -d /etc/resolver ]; then
+    chown "${resolver_mode% *}" /etc/resolver || return 1
+    chmod "${resolver_mode#* }" /etc/resolver || return 1
+  fi
+  restore_job "$charon_label" || failed=1
+  restore_job "$helper_label" || failed=1
+  [ "$failed" -eq 0 ] || return 1
+  # A Homebrew charon stopped above isn't restarted: that would mean running Homebrew's
+  # code as root. An older SwanBar starts it again on its next connect.
+  if [ -n "$ota_id" ]; then
+    say "restored previous files and registrations; OTA coordinator must verify health"
+  else
+    say "the previous install is back in place"
+  fi
+}
 check_directory / system
 check_directory /Library system
 check_directory /Library/LaunchDaemons system
@@ -223,8 +336,32 @@ if [ -e /Library/PrivilegedHelperTools ] || [ -L /Library/PrivilegedHelperTools 
 fi
 for dir in "$root" "$root/engine" "$root/engine/versions" "$root/config"; do ensure_directory "$dir" 755; done
 for dir in "$root/state" "$root/updates"; do ensure_directory "$dir" 700; done
-stage="$(mktemp -d "$root/updates/install.XXXXXX")"
-check_directory "$stage" 700
+if [ -n "$ota_id" ]; then
+  stage="$root/updates/ota-$ota_id"
+  check_directory "$stage" 700
+else
+  stage="$(mktemp -d "$root/updates/install.XXXXXX")"
+  check_directory "$stage" 700
+fi
+if [ "$recover" -eq 1 ]; then
+  backup="$stage/backup"
+  check_directory "$backup" 755
+  {
+    IFS= read -r engine_id
+    IFS= read -r prev_current
+    IFS= read -r previous_jobs
+    IFS= read -r resolver_mode
+  } < "$stage/rollback-record"
+  [[ "$engine_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid recovery engine id"
+  [[ "$prev_current" =~ ^versions/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid previous engine id"
+  [ -d "$backup/previous.app" ] && [ ! -L "$backup/previous.app" ] || die "missing rollback application"
+  engine="$stage/engine/$engine_id"
+  engine_dest="$root/engine/versions/$engine_id"
+  # A previous failed restore can leave a partial scratch copy.
+  rm -rf "$stage/restoring"
+  rollback || exit 5
+  exit 0
+fi
 
 # --- 2. Check the new app and engine in staging (changes nothing) ----------------------
 
@@ -371,82 +508,24 @@ for plist in "$helper_label" "$charon_label"; do
   fi
 done
 if [ -e "$root/config/trusted-client" ]; then cp -p "$root/config/trusted-client" "$backup/trusted-client"; fi
+if [ -e "$root/config/installed-release" ]; then
+  cp -p "$root/config/installed-release" "$backup/installed-release"
+fi
 
-restore() {
-  local saved="$1" destination="$2" copy="$stage/restoring"
-  # Keep the original backup in place until recovery is verified, including launchd.
-  if [ -e "$saved" ] || [ -L "$saved" ]; then
-    if cp -pPR "$saved" "$copy" && mv -fh "$copy" "$destination"; then return 0; fi
-  else
-    if rm -f "$destination"; then return 0; fi
-  fi
-  echo "SwanBar install: could not restore $destination (backup path: $saved)" >&2
-  return 1
-}
-
-restore_job() {
-  local job="$1" plist="/Library/LaunchDaemons/$1.plist" status
-  case " $previous_jobs " in
-    *" $job "*)
-      if launchctl bootstrap system "$plist"; then
-        if job_registration "$job"; then return 0; fi
-        echo "SwanBar install: system/$job is not registered after restoring $plist" >&2
-      else
-        status=$?
-        echo "SwanBar install: rollback bootstrap failed for $plist (exit $status)" >&2
-      fi
-      ;;
-    *)
-      if job_registration "$job"; then
-        echo "SwanBar install: system/$job is registered but was absent before setup" >&2
-      else
-        [ "$?" -eq 1 ] && return 0
-      fi
-      ;;
-  esac
-  return 1
-}
-
-rollback() {
-  local failed=0
-  say "rolling back to the previous install"
-  unload_job "$charon_label" || failed=1
-  unload_job "$helper_label" || failed=1
-  [ "$failed" -eq 0 ] || return 1
-  if [ -d "$backup/engine" ]; then
-    rm -rf "$engine_dest" || return 1
-    restore "$backup/engine" "$engine_dest" || return 1
-  elif [ ! -d "$engine" ]; then
-    # A successful same-volume rename consumes the staged engine.
-    rm -rf "$engine_dest" || return 1
-  fi
-  if [ -n "$prev_current" ]; then
-    ln -sfh "$prev_current" "$root/engine/current" || return 1
-  else
-    rm -f "$root/engine/current" || return 1
-  fi
-  restore "$backup/helper" "$helper_dest" || return 1
-  restore "$backup/$helper_label.plist" "/Library/LaunchDaemons/$helper_label.plist" || return 1
-  restore "$backup/$charon_label.plist" "/Library/LaunchDaemons/$charon_label.plist" || return 1
-  restore "$backup/trusted-client" "$root/config/trusted-client" || return 1
-  if [ -e "$backup/previous.app" ] || [ -L "$backup/previous.app" ]; then
-    rm -rf "$apps_dest" || return 1
-    restore "$backup/previous.app" "$apps_dest" || return 1
-  elif [ "$installed_app" -eq 1 ]; then
-    rm -rf "$apps_dest" || return 1
-  fi
-  if [ -n "$resolver_mode" ] && [ -d /etc/resolver ]; then
-    chown "${resolver_mode% *}" /etc/resolver || return 1
-    chmod "${resolver_mode#* }" /etc/resolver || return 1
-  fi
-  restore_job "$charon_label" || failed=1
-  restore_job "$helper_label" || failed=1
-  [ "$failed" -eq 0 ] || return 1
-  # A Homebrew charon stopped above isn't restarted: that would mean running Homebrew's
-  # code as root. An older SwanBar starts it again on its next connect.
-  say "the previous install is back in place"
-}
 engine_dest="$root/engine/versions/$engine_id"
+if [ -n "$ota_id" ]; then
+  [[ "$prev_current" =~ ^versions/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid installed engine id"
+  [ -d "$apps_dest" ] && [ ! -L "$apps_dest" ] || die "missing installed application"
+  cp -pPR "$apps_dest" "$backup/previous.app"
+  [ "$(stat -f '%d' "$stage")" = "$(stat -f '%d' "$root/engine/versions")" ] \
+    || die "OTA staging and engine versions must share a volume"
+  if [ -d "$engine_dest" ]; then cp -pPR "$engine_dest" "$backup/engine"; fi
+  # Persist all recovery inputs before modifying the installed system. The
+  # coordinator owns these files until a healthy commit or verified restoration.
+  printf '%s\n' "$engine_id" "$prev_current" "$previous_jobs" "$resolver_mode" > "$stage/rollback-record.tmp"
+  mv -fh "$stage/rollback-record.tmp" "$stage/rollback-record"
+  sync
+fi
 committing=1
 
 # 4a. Stop the running engines. SwanBar's: launchd stops charon, which removes its SAs,
@@ -500,7 +579,9 @@ if [ "${leftover_sas:-0}" -gt 0 ]; then
 fi
 
 # 4c. Put the new install in place.
-if [ -d "$engine_dest" ]; then mv "$engine_dest" "$backup/engine"; fi
+if [ -d "$engine_dest" ]; then
+  if [ -n "$ota_id" ]; then rm -rf "$engine_dest"; else mv "$engine_dest" "$backup/engine"; fi
+fi
 mv "$engine" "$engine_dest"
 ln -s "versions/$engine_id" "$root/engine/current.new"
 mv -fh "$root/engine/current.new" "$root/engine/current"
@@ -515,8 +596,10 @@ done
 # Replaces whatever is at /Applications/SwanBar.app (often the same app, user-owned,
 # dragged there from the .dmg, or an older SwanBar) with the checked, root-owned copy.
 if [ -e "$apps_dest" ] || [ -L "$apps_dest" ]; then
-  mv "$apps_dest" "$backup/previous.app"
+  if [ -n "$ota_id" ]; then rm -rf "$apps_dest"; else mv "$apps_dest" "$backup/previous.app"; fi
 fi
+build="$(plist_value CFBundleVersion 2>/dev/null || true)"
+version="$(plist_value CFBundleShortVersionString 2>/dev/null || true)"
 mv "$app" "$apps_dest"
 installed_app=1
 
@@ -524,6 +607,17 @@ printf '%s\n' "$cdhash" > "$root/config/trusted-client.new"
 chown root:wheel "$root/config/trusted-client.new"
 chmod 644 "$root/config/trusted-client.new"
 mv -f "$root/config/trusted-client.new" "$root/config/trusted-client"
+if [[ "$build" =~ ^[1-9][0-9]{0,17}$ && "$version" =~ ^[0-9]{1,9}(\.[0-9]{1,9}){1,2}$ ]]; then
+  # One rename publishes build, version and the sealed app identity together.
+  printf '%s\n' "$build" "$version" "$cdhash" > "$stage/installed-release"
+  chmod 600 "$stage/installed-release"
+  mv -fh "$stage/installed-release" "$root/config/installed-release"
+else
+  # Old/manual builds may use a noninteger version. Keep setup working while
+  # requiring a supported signed baseline before accepting an OTA update.
+  rm -f "$root/config/installed-release"
+fi
+
 chmod -RN "$root" 2>/dev/null || true
 
 check_permissions || die "the installed files have the wrong owner or permissions"

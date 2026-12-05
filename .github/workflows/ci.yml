@@ -254,7 +254,9 @@ jobs:
           name: engine
           path: build/engine
       - name: Build, bundle and sign
-        run: tools/build-app.sh build/engine build/app
+        run: tools/build-app.sh build/engine build/app MARKETING_VERSION=1.0.0 CURRENT_PROJECT_VERSION=100
+      - name: Verify the OTA signing pipeline with an ephemeral key
+        run: bash ci/ota-signing-test.sh build/app/SwanBar.app
       - name: Zip
         run: ditto -c -k --keepParent build/app/SwanBar.app build/SwanBar.app.zip
       - uses: actions/upload-artifact@v4
@@ -283,3 +285,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/install-test.sh "${{ matrix.scenario }}" build/app/SwanBar.app
+
+  ota-install:
+    name: Secure OTA lifecycle (${{ matrix.scenario }})
+    needs: app
+    runs-on: xcode-27
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [startup, recovery]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select newest Xcode
+        run: *select-xcode
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+          path: build
+      - name: Unzip
+        run: ditto -x -k build/SwanBar.app.zip build/app
+      - name: Exercise the privileged OTA lifecycle
+        run: bash ci/ota-install-test.sh build/app/SwanBar.app "${{ matrix.scenario }}"

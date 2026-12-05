@@ -74,6 +74,9 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
     private func exitIfIdle() {
         idleTimer = nil
         guard clients == 0 else { return }
+        // The installer owns engine and resolver state while replacing the app.
+        // Idle shutdown can exit without mutating that state.
+        guard let lease = try? EngineManager.acquireInstallationLock() else { exit(0) }
         if EngineManager.isCharonRunning(), !isEstablished(nil) {
             _ = try? EngineManager.stopCharon()
             _ = splitDNS.removeAll()
@@ -81,6 +84,7 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
         if !EngineManager.isCharonRunning() {
             SecretFile.remove(atPath: PrivilegedPaths.connectionConfig)
         }
+        EngineManager.releaseInstallationLock(lease)
         exit(0)
     }
 
@@ -103,8 +107,30 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
         }
     }
 
+    func confirmOTAStartup(transaction: String, reply: @escaping (String?) -> Void) {
+        queue.async {
+            do {
+                guard let id = UUID(uuidString: transaction) else {
+                    throw HelperFailure("Invalid OTA startup transaction.")
+                }
+                try OTAReplacement.confirmStartup(id)
+                reply(nil)
+            } catch {
+                reply("\(error)")
+            }
+        }
+    }
+
     func connect(profile profileData: Data, psk: String, xauthPassword: String, reply: @escaping ([String]?, String?) -> Void) {
         queue.async {
+            let lease: UUID
+            do {
+                lease = try EngineManager.acquireInstallationLock()
+            } catch {
+                reply(nil, "\(error)")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock(lease) }
             do {
                 let profile = try JSONDecoder().decode(VPNProfile.self, from: profileData)
                 guard self.isValidConnectionName(profile.connectionName) else {
@@ -143,6 +169,14 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func disconnect(connectionName: String, reply: @escaping (String?) -> Void) {
         queue.async {
+            let lease: UUID
+            do {
+                lease = try EngineManager.acquireInstallationLock()
+            } catch {
+                reply("\(error)")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock(lease) }
             guard self.isValidConnectionName(connectionName) else {
                 reply("Invalid connection name")
                 return
@@ -195,6 +229,11 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func applySplitDNS(domains: [String], servers: [String], reply: @escaping ([String]) -> Void) {
         queue.async {
+            guard let lease = try? EngineManager.acquireInstallationLock() else {
+                reply(domains)
+                return
+            }
+            defer { EngineManager.releaseInstallationLock(lease) }
             guard self.ensureResolverDirectory() else {
                 reply(domains)
                 return
@@ -205,12 +244,22 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func removeSplitDNS(reply: @escaping ([String]) -> Void) {
         queue.async {
+            guard let lease = try? EngineManager.acquireInstallationLock() else {
+                reply(["SwanBar setup is already in progress."])
+                return
+            }
+            defer { EngineManager.releaseInstallationLock(lease) }
             reply(self.splitDNS.removeAll())
         }
     }
 
     func cleanUpStaleState(connectionName: String, reply: @escaping (String?) -> Void) {
         queue.async {
+            guard let lease = try? EngineManager.acquireInstallationLock() else {
+                reply("SwanBar setup is already in progress.")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock(lease) }
             guard self.isValidConnectionName(connectionName) else {
                 reply("Invalid connection name")
                 return
@@ -262,6 +311,14 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
 
     func selfTest(reply: @escaping (String?, String?) -> Void) {
         queue.async {
+            let lease: UUID
+            do {
+                lease = try EngineManager.acquireInstallationLock()
+            } catch {
+                reply(nil, "\(error)")
+                return
+            }
+            defer { EngineManager.releaseInstallationLock(lease) }
             let wasRunning = EngineManager.isCharonRunning()
             do {
                 try EngineManager.startCharon()

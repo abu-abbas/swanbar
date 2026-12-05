@@ -28,6 +28,14 @@ let package = Package(
                 "InstallationVerifier.swift",
                 "HelperProtocol.swift",
                 "LegacyStrongSwan.swift",
+                "OTARelease.swift",
+                "OTAArchive.swift",
+                "OTAApplication.swift",
+                "OTAReleaseTrust.swift",
+                "OTADownload.swift",
+                "OTAInstallState.swift",
+                "OTAWatchdogCleanup.swift",
+                "OTAPrivilegedStaging.swift",
             ]
         ),
         .executableTarget(

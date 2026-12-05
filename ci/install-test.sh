@@ -118,6 +118,31 @@ clean)
   check "no Homebrew on this Mac now" bash -c "! command -v brew >/dev/null && [ ! -e /opt/homebrew ]"
   check "install" install_app
   verify_installed
+  # A separate root process holds the exact lock used by the installer and helper.
+  # Use a live shell PID so shlock cannot mistake the fixture for an abandoned lock.
+  lock_path="/var/run/$label.install.lock"
+  sudo shlock -f "$lock_path" -p "$$"
+  blocked_output="$("$bin" --helper-self-test 2>&1)" && blocked_status=0 || blocked_status=$?
+  sudo rm -f "$lock_path"
+  check "helper refuses to start charon during installation" test "$blocked_status" -eq 1
+  check "helper identifies an installation lock conflict" grep -Fq "setup or a VPN operation is already in progress" <<< "$blocked_output"
+  check "lock conflict left charon stopped" test -z "$(job_pid "$label.charon")"
+  helper="/Library/PrivilegedHelperTools/$label.helper"
+  preflight_status=0
+  preflight_output="$("$helper" --ota-preflight 2>&1)" || preflight_status=$?
+  check "OTA preflight rejects non-root execution" test "$preflight_status" -eq 1
+  check "non-root OTA preflight identifies the authorization failure" grep -Fq "requires root authorization" <<< "$preflight_output"
+  preflight_status=0
+  preflight_output="$(sudo "$helper" --ota-preflight 2>&1)" || preflight_status=$?
+  check "root OTA preflight rejects missing metadata descriptors" test "$preflight_status" -eq 1
+  check "root OTA preflight identifies missing input" grep -Fq "Invalid OTA metadata descriptor or size" <<< "$preflight_output"
+  expected_baseline="$(printf '%s\n' \
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" \
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" \
+    "$(bundle_cdhash "$app")")"
+  check "signed installer records one build, version and CDHash baseline" test \
+    "$(sudo cat "$root/config/installed-release")" = "$expected_baseline"
+
   check "installing the same app again is a no-op that succeeds" install_app
   verify_installed
   verify_idle_exit
@@ -190,6 +215,7 @@ quarantine)
   # A correctly signed fixture can fail at the final engine check. Verify the
   # previous app and privileged jobs are restored and still usable.
   before="$(shasum -a 256 "$app/Contents/_CodeSignature/CodeResources")"
+  previous_baseline="$(sudo cat "$root/config/installed-release")"
   broken="$fixture/Broken/SwanBar.app"
   mkdir "$fixture/Broken"
   ditto "$bundle" "$broken"
@@ -204,6 +230,9 @@ quarantine)
   check "failure occurred in the engine health check" grep -Fq "charon didn't load the ci-missing-plugin plugin" <<< "$output"
   check "the prior install was restored" grep -Fq "the previous install is back in place" <<< "$output"
   check "rollback restored the previous signed app" test "$(shasum -a 256 "$app/Contents/_CodeSignature/CodeResources")" = "$before"
+  check "rollback restored the complete authenticated baseline" test \
+    "$(sudo cat "$root/config/installed-release")" = "$previous_baseline"
+
   app_src="$bundle"
   verify_installed
 
