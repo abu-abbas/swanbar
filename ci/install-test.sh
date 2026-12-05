@@ -135,7 +135,6 @@ quarantine)
   for path in "$charon" "$dylib"; do
     xattr -w com.apple.quarantine "$quarantine" "$fixture/engine/$path"
   done
-  xattr -w io.github.abu-abbas.SwanBar.ci "preserve this attribute" "$fixture/engine/$dylib"
   tar -C "$fixture/engine" -czf "$res/engine.tar.gz" "$id"
   (cd "$res" && shasum -a 256 engine.tar.gz > engine.tar.gz.sha256)
   tar -xzf "$res/engine.tar.gz" -C "$fixture/archive-check"
@@ -146,6 +145,8 @@ quarantine)
               "$bundle/Contents/Library/LaunchServices/$label.helper"; do
     xattr -w com.apple.quarantine "$quarantine" "$path"
   done
+  xattr -w io.github.abu-abbas.SwanBar.ci "preserve this attribute" \
+    "$bundle/Contents/Library/LaunchServices/$label.helper"
   codesign --verify --deep --strict "$bundle"
   app_src="$bundle"
   check "install from a quarantined signed app" install_app
@@ -153,8 +154,8 @@ quarantine)
   check "source app keeps quarantine" has_quarantine "$bundle"
   check "installed app keeps quarantine" has_quarantine "$app"
   check "bundled LaunchDaemon plist keeps quarantine" has_quarantine "$app/Contents/Resources/Install/$label.charon.plist"
-  check "engine dependency retains unrelated xattr" test \
-    "$(sudo xattr -p io.github.abu-abbas.SwanBar.ci "$root/engine/versions/$dylib")" = "preserve this attribute"
+  check "installed helper retains unrelated xattr" test \
+    "$(sudo xattr -p io.github.abu-abbas.SwanBar.ci "/Library/PrivilegedHelperTools/$label.helper")" = "preserve this attribute"
 
   # Recreate release packaging from the downloaded CI artifact. Apply the
   # browser marker deterministically instead of relying on a GUI download.

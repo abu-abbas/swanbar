@@ -270,6 +270,7 @@ while IFS= read -r entry; do
 done < "$stage/engine-entries"
 
 mkdir "$stage/engine"
+# Keep the existing extraction policy for archived ownership and metadata.
 tar -xzf "$res/engine.tar.gz" -C "$stage/engine" --no-same-owner --no-same-permissions
 engine="$stage/engine/$engine_id"
 [ -d "$engine" ] && [ ! -L "$engine" ] || die "engine archive is empty or invalid"
