@@ -196,7 +196,7 @@ jobs:
     name: Production VPN data plane (macOS IPsec)
     needs: [engine, vpn-gateway]
     runs-on: xcode-27
-    steps:
+    steps: &vpn-data-plane-steps
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
@@ -211,6 +211,14 @@ jobs:
       - name: Verify production CHILD_SAs, protected traffic, rekey and cleanup
         timeout-minutes: 8
         run: ci/sanitizer-test.sh build/vpn-gateway build/engine
+
+  vpn-gateway-rekey:
+    name: Diagnostic VPN data plane (gateway-initiated rekey)
+    needs: [engine, vpn-gateway]
+    runs-on: xcode-27
+    env:
+      SWANBAR_CI_REKEY_PEER: gateway
+    steps: *vpn-data-plane-steps
 
   app:
     name: App with helper and engine

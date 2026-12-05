@@ -27,6 +27,13 @@ gateway_host=192.168.106.20
 gateway_inner=10.199.0.53
 status_url="http://$gateway_host:8080/cgi-bin/status"
 traffic_url="http://$gateway_inner:8080/proof"
+rekey_peer="${SWANBAR_CI_REKEY_PEER:-client}"
+guest_args='console=ttyAMA0 rdinit=/init panic=-1 ipv6.disable=1'
+case "$rekey_peer" in
+  client) ;;
+  gateway) guest_args="$guest_args swanbar_rekey_peer=gateway" ;;
+  *) echo "::error::Unknown CI rekey peer: $rekey_peer"; exit 1 ;;
+esac
 qemu="$(command -v qemu-system-aarch64)"
 work="$(mktemp -d /private/tmp/swanbar-ci.XXXXXX)"
 vm_pidfile="$work/gateway.pid"
@@ -167,7 +174,7 @@ start_gateway() {
   "${launch_qemu[@]}" -machine virt -cpu max -accel tcg,thread=multi -smp 2 -m 512 \
     -nodefaults -display none -serial stdio -no-reboot -pidfile "$vm_pidfile" \
     -kernel "$gateway_out/kernel" -initrd "$gateway_out/initramfs.gz" \
-    -append 'console=ttyAMA0 rdinit=/init panic=-1 ipv6.disable=1' \
+    -append "$guest_args" \
     -netdev "$netdev" -device virtio-net-pci,netdev=hostnet > "$work/gateway-$backend.log" 2>&1 &
   vm_launcher=$!
 }
@@ -423,18 +430,28 @@ read_counters() {
 }
 
 tunnel_traffic() {
-  local vip="$1" payload before_client before_gateway
+  local vip="$1" payload http_status=0 before_client before_gateway
   read_counters || return 1
   before_client="$client_counters"
   before_gateway="$gateway_counters"
-  payload="$(get_http --interface "$vip" "$traffic_url")" || return 1
-  [ "$payload" = swanbar-ci-tunnel ] || return 1
+  payload="$(get_http --interface "$vip" "$traffic_url")" || http_status=$?
   read_counters || return 1
   echo "CHILD_SA counters (rx bytes, tx bytes, rx packets, tx packets):"
   echo "  client $client_child: $before_client -> $client_counters"
   echo "  gateway $gateway_child: $before_gateway -> $gateway_counters"
-  counter_growth "$before_client" "$client_counters" &&
+  [ "$http_status" -eq 0 ] && [ "$payload" = swanbar-ci-tunnel ] &&
+    counter_growth "$before_client" "$client_counters" &&
     counter_growth "$before_gateway" "$gateway_counters"
+}
+
+request_rekey() {
+  if [ "$rekey_peer" = client ]; then
+    client_swanctl --rekey --child net
+  else
+    local reply
+    reply="$(get_http -X POST "http://$gateway_host:8080/cgi-bin/rekey")" || return 1
+    [ "$reply" = gateway-rekey-accepted ]
+  fi
 }
 
 # Control and data paths are distinct. Establish that the payload cannot be
@@ -456,6 +473,7 @@ expect "failed authentication left both endpoints clean" wait_until 20 endpoints
 echo "::endgroup::"
 
 echo "::group::Connect, pass traffic, rekey, pass traffic and disconnect (x3)"
+echo "VICI rekey initiator: $rekey_peer"
 gateway_interface="$(route -n get "$gateway_host" | awk '$1 == "interface:" { print $2 }')"
 # Capture only ESP metadata on the VM link. No IPsec keys or payload dumps.
 sudo /bin/sh -c 'echo "$$" > "$1"; shift; exec /usr/sbin/tcpdump "$@"' sh "$esp_pidfile" \
@@ -474,7 +492,7 @@ for round in 1 2 3; do
   old_client="$client_child"
   old_gateway="$gateway_child"
   pre_rekey_esp="$(netstat -s -p ipsec 2>&1 || true)"
-  expect "round $round: rekey CHILD_SA through VICI" client_swanctl --rekey --child net
+  expect "round $round: $rekey_peer requested CHILD_SA rekey through VICI" request_rekey
   expect "round $round: both replaced their CHILD_SA" wait_until 20 read_children "$old_client" "$old_gateway"
   expect "round $round: HTTP increased counters on both replacement CHILD_SAs" tunnel_traffic "$vip"
   expect "round $round: terminate" client_swanctl --terminate --ike ci --timeout 20

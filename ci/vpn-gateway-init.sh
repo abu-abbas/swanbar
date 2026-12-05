@@ -118,6 +118,23 @@ else
 fi
 CGI
 chmod 755 /run/status/cgi-bin/status
+# The diagnostic variant accepts only a fixed rekey request from the CI Mac
+# over the host-only interface. The protected HTTP server has no control CGI.
+if grep -qw swanbar_rekey_peer=gateway /proc/cmdline; then
+    cat > /run/status/cgi-bin/rekey <<'CGI'
+#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ "${REQUEST_METHOD:-}" != POST ] || [ "${REMOTE_ADDR:-}" != 192.168.106.1 ]; then
+    printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nForbidden\n'
+elif swanctl --rekey --child net --ike gw >/dev/console 2>&1; then
+    printf 'Content-Type: text/plain\r\n\r\ngateway-rekey-accepted\n'
+else
+    printf 'Status: 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nRekey failed\n'
+fi
+CGI
+    chmod 755 /run/status/cgi-bin/rekey
+fi
 busybox-extras httpd -p "$inner:8080" -h /run/traffic
 busybox-extras httpd -p "$outer:8080" -h /run/status
 echo "SwanBar gateway ready"
