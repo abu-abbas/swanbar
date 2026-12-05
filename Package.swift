@@ -29,6 +29,7 @@ let package = Package(
                 "HelperProtocol.swift",
                 "LegacyStrongSwan.swift",
                 "OTARelease.swift",
+                "OTAArchive.swift",
             ]
         ),
         .executableTarget(
