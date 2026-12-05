@@ -123,6 +123,8 @@ jobs:
     name: Engine under ASan/UBSan (IKEv1 negotiation)
     needs: [engine, vpn-gateway]
     runs-on: xcode-27
+    env:
+      SWANBAR_CI_DIRECT_LINK: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Select newest Xcode
@@ -203,6 +205,8 @@ jobs:
     name: Production VPN data plane (macOS IPsec)
     needs: [engine, vpn-gateway]
     runs-on: xcode-27
+    env:
+      SWANBAR_CI_DIRECT_LINK: "1"
     steps: &vpn-data-plane-steps
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -224,6 +228,7 @@ jobs:
     needs: [engine, vpn-gateway]
     runs-on: xcode-27
     env:
+      SWANBAR_CI_DIRECT_LINK: "1"
       SWANBAR_CI_REKEY_PEER: gateway
     steps: *vpn-data-plane-steps
 
@@ -232,15 +237,8 @@ jobs:
     needs: [engine, vpn-gateway]
     runs-on: xcode-27
     env:
-      SWANBAR_CI_ESP_TRANSPORT: natt
-    steps: *vpn-data-plane-steps
-
-  vpn-direct-link:
-    name: Diagnostic VPN data plane (native ESP over direct utun)
-    needs: [engine, vpn-gateway]
-    runs-on: xcode-27
-    env:
       SWANBAR_CI_DIRECT_LINK: "1"
+      SWANBAR_CI_ESP_TRANSPORT: natt
     steps: *vpn-data-plane-steps
 
   app:

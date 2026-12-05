@@ -50,6 +50,7 @@ client_started=0
 vm_launcher=""
 vmnet_launcher=""
 direct_launcher=""
+direct_interface=""
 esp_launcher=""
 
 client_swanctl() { sudo "$swanctl" "$@" --uri "$client_uri"; }
@@ -121,6 +122,14 @@ cleanup() {
   fi
   if [ -n "$direct_launcher" ]; then
     stop_test_process "$direct_launcher" "$direct_pidfile"
+    if [ -n "$direct_interface" ]; then
+      if wait_until 10 direct_interface_removed; then
+        echo "Cleanup removed the point-to-point utun interface."
+      else
+        echo "::error::Point-to-point test interface $direct_interface survived cleanup"
+        status=1
+      fi
+    fi
   fi
   if [ "$status" -ne 0 ]; then
     while IFS= read -r file; do
@@ -154,6 +163,8 @@ wait_until() {
     sleep 0.5
   done
 }
+
+direct_interface_removed() { ! /sbin/ifconfig "$direct_interface" >/dev/null 2>&1; }
 
 # The host-only layer carries raw IPsec packets. TCG avoids a dependency on
 # nested hardware virtualization on hosted ARM64.
@@ -236,6 +247,14 @@ if ! wait_for_gateway; then
   fi
 fi
 echo "Isolated Linux gateway is reachable through $backend and matches its boot SAD/SPD baseline."
+if [ "$backend" = direct-utun ]; then
+  guest_interface="$(route -n get "$gateway_host" | awk '$1 == "interface:" { print $2 }')"
+  if ! [[ "$guest_interface" =~ ^utun[0-9]+$ ]]; then
+    echo "::error::Direct guest route did not use utun: $guest_interface"
+    exit 1
+  fi
+  direct_interface="$guest_interface"
+fi
 
 cat > "$work/client.conf" <<CONF
 include $client/etc/strongswan.conf
