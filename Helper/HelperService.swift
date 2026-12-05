@@ -107,6 +107,20 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
         }
     }
 
+    func confirmOTAStartup(transaction: String, reply: @escaping (String?) -> Void) {
+        queue.async {
+            do {
+                guard let id = UUID(uuidString: transaction) else {
+                    throw HelperFailure("Invalid OTA startup transaction.")
+                }
+                try OTAReplacement.confirmStartup(id)
+                reply(nil)
+            } catch {
+                reply("\(error)")
+            }
+        }
+    }
+
     func connect(profile profileData: Data, psk: String, xauthPassword: String, reply: @escaping ([String]?, String?) -> Void) {
         queue.async {
             do {

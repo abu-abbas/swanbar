@@ -41,10 +41,10 @@ public nonisolated enum OTAPrivilegedStaging {
         return try action(release, app)
     }
 
-    struct Baseline {
-        let build: UInt64
-        let version: String
-        let cdhash: String
+    public struct Baseline {
+        public let build: UInt64
+        public let version: String
+        public let cdhash: String
 
         init(record: String) throws {
             let fields = record.split(separator: "\n", omittingEmptySubsequences: false)
@@ -61,7 +61,7 @@ public nonisolated enum OTAPrivilegedStaging {
         }
     }
 
-    private static func readInstalledRelease() throws -> Baseline {
+    public static func readInstalledRelease() throws -> Baseline {
         guard geteuid() == 0,
               [PrivilegedPaths.root, PrivilegedPaths.config, PrivilegedPaths.updates,
                PrivilegedPaths.installedApp, PrivilegedPaths.trustedClient]

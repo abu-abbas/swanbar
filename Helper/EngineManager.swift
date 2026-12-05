@@ -47,13 +47,23 @@ enum EngineManager {
 
     // Use the same shlock as install.sh. Its owner is this helper's PID, so a
     // terminated helper cannot hold the installer indefinitely.
-    static func acquireInstallationLock() throws {
+    static func acquireInstallationLock(allowPendingOTA: Bool = false) throws {
         let result = try ProcessRunner.run(
             "/usr/bin/shlock", ["-f", installationLock, "-p", String(getpid())],
             timeout: 10, environment: environment
         )
         guard result.exitCode == 0 else {
             throw HelperFailure("SwanBar setup or a VPN operation is already in progress.")
+        }
+        if !allowPendingOTA {
+            do {
+                guard try OTAInstallState.system.pending() == nil else {
+                    throw HelperFailure("SwanBar is verifying or recovering an update.")
+                }
+            } catch {
+                releaseInstallationLock()
+                throw error
+            }
         }
     }
 

@@ -44,11 +44,11 @@ public nonisolated struct OTAInstallState {
         try locked { max(installedBuild, $0.acceptedBuild) }
     }
 
-    public func begin(build: UInt64, installedBuild: UInt64) throws -> Pending {
+    public func begin(build: UInt64, installedBuild: UInt64, id: UUID = UUID()) throws -> Pending {
         try locked { journal in
             guard journal.pending == nil else { throw JournalError.inProgress }
             guard build > max(journal.acceptedBuild, installedBuild) else { throw JournalError.staleBuild }
-            let pending = Pending(id: UUID(), build: build, phase: .prepared)
+            let pending = Pending(id: id, build: build, phase: .prepared)
             journal.pending = pending
             try persist(journal)
             return pending

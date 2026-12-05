@@ -1,0 +1,218 @@
+import Darwin
+import Foundation
+import SwanBarCore
+
+/// One root process owns the transaction. A temporary RunAtLoad job can recover
+/// it after that process exits or after reboot. The journal decides which build
+/// may be committed; the installer owns only the file replacement and backups.
+enum OTAReplacement {
+    private static let state = OTAInstallState.system
+    private static let label = "io.github.abu-abbas.SwanBar.ota-recovery"
+    private static let plist = "/Library/LaunchDaemons/\(label).plist"
+
+    static func install(from request: URL) throws {
+        guard geteuid() == 0 else { throw HelperFailure("OTA installation requires administrator authorization.") }
+        try exclusively {
+            let user = try consoleUser()
+            var held = true
+            try EngineManager.acquireInstallationLock()
+            defer { if held { EngineManager.releaseInstallationLock() } }
+            guard !EngineManager.isCharonRunning() else { throw HelperFailure("Disconnect the VPN before updating.") }
+            try EngineManager.verify()
+            let previous = try OTAPrivilegedStaging.readInstalledRelease()
+            let manifest = try input("manifest", from: request, owner: user)
+            let signature = try input("signature", from: request, owner: user)
+            let archive = try input("archive", from: request, owner: user)
+            defer { try? manifest.close(); try? signature.close(); try? archive.close() }
+            try OTAPrivilegedStaging.withVerifiedApplication(
+                manifest: metadata(manifest, limit: 65_536), signature: metadata(signature, limit: 64),
+                archive: archive
+            ) { release, app in
+                let id = UUID()
+                let directory = workspace(id)
+                do {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                            attributes: [.posixPermissions: 0o700])
+                    let resources = URL(fileURLWithPath: PrivilegedPaths.installedApp)
+                        .appendingPathComponent("Contents/Resources/Install")
+                    try FileManager.default.copyItem(at: resources.appendingPathComponent("install.sh"),
+                                                     to: directory.appendingPathComponent("installer"))
+                    try FileManager.default.copyItem(at: URL(fileURLWithPath: PrivilegedPaths.helperExecutable),
+                                                     to: directory.appendingPathComponent("recovery-helper"))
+                    try installRecoveryJob(directory, id: id)
+                    let transaction = try state.begin(build: release.build, installedBuild: previous.build, id: id)
+                    let replacing = try state.beginReplacement(transaction)
+                    EngineManager.releaseInstallationLock()
+                    held = false
+                    try installer(replacing, recovering: false, app: app)
+                    let awaiting = try state.awaitHealth(replacing)
+                    try launch(user: user, transaction: awaiting.id)
+
+                    for _ in 0..<120 {
+                        if let current = try state.pending(), current.id == transaction.id, current.phase == .healthy {
+                            try state.commitHealthy(current)
+                            finish(directory, fromRecoveryJob: false)
+                            return
+                        }
+                        Thread.sleep(forTimeInterval: 0.5)
+                    }
+                    throw HelperFailure("The updated app did not confirm successful startup and engine health.")
+                } catch {
+                    if held {
+                        EngineManager.releaseInstallationLock()
+                        held = false
+                    }
+                    do {
+                        if try state.pending()?.id == id {
+                            try recover(fromRecoveryJob: false)
+                        } else {
+                            finish(directory, fromRecoveryJob: false)
+                        }
+                    }
+                    catch let recovery { throw HelperFailure("Update failed: \(error)\nRecovery remains pending: \(recovery)") }
+                    throw error
+                }
+            }
+        }
+    }
+
+    static func watchdog(id: UUID) throws {
+        guard geteuid() == 0 else { throw HelperFailure("OTA recovery requires root.") }
+        try exclusively {
+            let pending = try state.pending()
+            if pending?.id == id {
+                try recover(fromRecoveryJob: true)
+            } else if pending == nil {
+                finish(workspace(id), fromRecoveryJob: true)
+            }
+        }
+    }
+
+    /// Called only by the XPC listener after its code signing requirement has
+    /// authenticated the newly installed SwanBar process.
+    static func confirmStartup(_ identifier: UUID) throws {
+        try EngineManager.acquireInstallationLock(allowPendingOTA: true)
+        defer { EngineManager.releaseInstallationLock() }
+        guard let pending = try state.pending(), pending.id == identifier, pending.phase == .awaitingHealth,
+              try OTAPrivilegedStaging.readInstalledRelease().build == pending.build else {
+            throw HelperFailure("Startup confirmation does not match the pending update.")
+        }
+        try checkEngine()
+        _ = try state.recordHealthy(pending)
+    }
+
+    private static func recover(fromRecoveryJob: Bool) throws {
+        guard let pending = try state.pending() else { return }
+        let directory = workspace(pending.id)
+        if pending.phase == .healthy {
+            // Health was confirmed before the original process was interrupted.
+            try state.commitHealthy(pending)
+        } else {
+            if FileManager.default.fileExists(atPath: directory.appendingPathComponent("rollback-record").path) {
+                try installer(pending, recovering: true, app: nil)
+            }
+            try EngineManager.acquireInstallationLock(allowPendingOTA: true)
+            defer { EngineManager.releaseInstallationLock() }
+            _ = try OTAPrivilegedStaging.readInstalledRelease()
+            try checkEngine()
+            try state.recordRecovery(pending)
+        }
+        finish(directory, fromRecoveryJob: fromRecoveryJob)
+    }
+
+    private static func checkEngine() throws {
+        guard !EngineManager.isCharonRunning() else { throw HelperFailure("VPN engine is already running.") }
+        do {
+            try EngineManager.startCharon()
+            _ = try EngineManager.checkRunningCharon()
+        } catch {
+            try? EngineManager.stopCharon()
+            throw error
+        }
+        try EngineManager.stopCharon()
+    }
+
+    private static func installer(_ pending: OTAInstallState.Pending, recovering: Bool, app: URL?) throws {
+        var args = [workspace(pending.id).appendingPathComponent("installer").path,
+                    "--ota-\(recovering ? "recover" : "install")=\(pending.id.uuidString)"]
+        if let app { args.append(app.path) }
+        try ProcessRunner.runChecked("/bin/bash", args, timeout: 300, environment: EngineManager.environment)
+    }
+
+    private static func workspace(_ id: UUID) -> URL {
+        URL(fileURLWithPath: PrivilegedPaths.updates).appendingPathComponent("ota-\(id.uuidString)")
+    }
+
+    private static func exclusively(_ operation: () throws -> Void) throws {
+        guard InstallationVerifier.problems(atFile: PrivilegedPaths.updates).isEmpty else {
+            throw HelperFailure("Unsafe OTA staging directory.")
+        }
+        let path = "\(PrivilegedPaths.updates)/ota-coordinator.lock"
+        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw HelperFailure("Could not open the OTA coordinator lock.") }
+        defer { _ = close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw HelperFailure("Could not lock the OTA coordinator.") }
+        try operation()
+    }
+
+    private static func installRecoveryJob(_ directory: URL, id: UUID) throws {
+        let config: [String: Any] = [
+            "Label": label, "RunAtLoad": true,
+            "ProgramArguments": [directory.appendingPathComponent("recovery-helper").path, "--ota-watch", id.uuidString]
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: config, format: .xml, options: 0)
+        try data.write(to: URL(fileURLWithPath: plist), options: .withoutOverwriting)
+        guard chmod(plist, 0o644) == 0 else { throw HelperFailure("Could not secure the OTA recovery job.") }
+        try ProcessRunner.runChecked("/bin/launchctl", ["bootstrap", "system", plist], timeout: 15,
+                                     environment: EngineManager.environment)
+    }
+
+    private static func finish(_ directory: URL, fromRecoveryJob: Bool) {
+        try? FileManager.default.removeItem(atPath: plist)
+        if !fromRecoveryJob {
+            _ = try? ProcessRunner.run("/bin/launchctl", ["bootout", "system/\(label)"], timeout: 15,
+                                       environment: EngineManager.environment)
+        }
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private static func consoleUser() throws -> uid_t {
+        var info = stat()
+        guard stat("/dev/console", &info) == 0, info.st_uid >= 501 else {
+            throw HelperFailure("A signed-in macOS user is required to relaunch SwanBar.")
+        }
+        return info.st_uid
+    }
+
+    private static func launch(user: uid_t, transaction: UUID) throws {
+        try ProcessRunner.runChecked("/bin/launchctl", [
+            "asuser", String(user), "/usr/bin/sudo", "-n", "-u", "#\(user)", "/usr/bin/open", "-n",
+            PrivilegedPaths.installedApp, "--args", "--ota-startup=\(transaction.uuidString)"
+        ], timeout: 20, environment: EngineManager.environment)
+    }
+
+    private static func input(_ name: String, from request: URL, owner: uid_t) throws -> FileHandle {
+        let directory = open(request.path, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw HelperFailure("Update input directory is unavailable.") }
+        defer { _ = close(directory) }
+        var info = stat()
+        guard fstat(directory, &info) == 0, info.st_uid == owner, info.st_mode & 0o077 == 0 else {
+            throw HelperFailure("Unsafe OTA input directory.")
+        }
+        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw HelperFailure("Missing OTA input.") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard fstat(fd, &info) == 0, info.st_uid == owner, info.st_nlink == 1,
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0 else {
+            throw HelperFailure("Unsafe OTA input file.")
+        }
+        return file
+    }
+
+    private static func metadata(_ file: FileHandle, limit: Int) throws -> Data {
+        guard let data = try file.read(upToCount: limit + 1), (1...limit).contains(data.count) else {
+            throw HelperFailure("Invalid OTA metadata size.")
+        }
+        return data
+    }
+}

@@ -2,6 +2,9 @@ import AppKit
 import SwiftUI
 
 struct SoftwareUpdateSettings: View {
+    @Environment(VPNViewModel.self) private var vpn
+    @State private var confirming = false
+    @State private var installing = false
     @AppStorage("softwareUpdateAutomaticallyCheck") private var automaticallyCheck = false
     @State private var task: Task<Void, Never>?
     @State private var candidate: OTADownload.Candidate?
@@ -41,7 +44,11 @@ struct SoftwareUpdateSettings: View {
                     Button("Download") { download(candidate) }
                         .disabled(task != nil)
                 }
-                if task != nil {
+                if candidate != nil, snapshot != nil {
+                    Button("Install and Relaunch") { confirming = true }
+                        .disabled(task != nil || vpn.state != .disconnected)
+                }
+                if task != nil && !installing {
                     Button("Cancel") { task?.cancel() }
                 }
             }
@@ -62,8 +69,13 @@ struct SoftwareUpdateSettings: View {
                 }
             }
         }
+        .confirmationDialog("Install the verified SwanBar update?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Install and Relaunch") { install() }
+            Button("Cancel", role: .cancel) {}
+        }
         .onAppear { if automaticallyCheck { check() } }
         .onDisappear {
+            guard !installing else { return }
             task?.cancel()
             try? snapshot?.close()
             snapshot = nil
@@ -98,6 +110,20 @@ struct SoftwareUpdateSettings: View {
             try Task.checkCancellation()
             snapshot = file
             status = "Download verified."
+        }
+    }
+
+    private func install() {
+        guard task == nil, vpn.state == .disconnected, let candidate, let snapshot else { return }
+        installing = true
+        run {
+            defer { installing = false }
+            status = "Installing and checking the new app…"
+            let result = await Task.detached {
+                Result { try EngineSetup.installUpdate(candidate, snapshot: snapshot) }
+            }.value
+            try result.get()
+            NSApp.terminate(nil)
         }
     }
 
