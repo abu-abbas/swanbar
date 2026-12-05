@@ -17,7 +17,17 @@ final class OTAInstallStateTests: XCTestCase {
         XCTAssertThrowsError(try reopened.begin(build: 13, installedBuild: 10)) {
             XCTAssertEqual($0 as? OTAInstallState.JournalError, .inProgress)
         }
-        try reopened.commitHealthy(first)
+        XCTAssertThrowsError(try reopened.commitHealthy(first)) {
+            XCTAssertEqual($0 as? OTAInstallState.JournalError, .invalidPhase)
+        }
+        let replacing = try state.beginReplacement(first)
+        XCTAssertEqual(try reopened.pending()?.phase, .replacing)
+        let awaiting = try reopened.awaitHealth(replacing)
+        XCTAssertThrowsError(try state.commitHealthy(awaiting)) {
+            XCTAssertEqual($0 as? OTAInstallState.JournalError, .invalidPhase)
+        }
+        let healthy = try state.recordHealthy(awaiting)
+        try reopened.commitHealthy(healthy)
         XCTAssertEqual(try state.floor(installedBuild: 10), 12)
         XCTAssertThrowsError(try state.begin(build: 12, installedBuild: 10)) {
             XCTAssertEqual($0 as? OTAInstallState.JournalError, .staleBuild)
@@ -26,7 +36,9 @@ final class OTAInstallStateTests: XCTestCase {
         XCTAssertThrowsError(try state.recordRecovery(first)) {
             XCTAssertEqual($0 as? OTAInstallState.JournalError, .wrongTransaction)
         }
-        try reopened.recordRecovery(next)
+        let interrupted = try state.beginReplacement(next)
+        XCTAssertEqual(try reopened.pending(), interrupted)
+        try reopened.recordRecovery(interrupted)
         XCTAssertEqual(try state.floor(installedBuild: 10), 12)
         XCTAssertNil(try state.pending())
     }

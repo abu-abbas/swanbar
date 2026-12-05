@@ -5,12 +5,17 @@ import Foundation
 /// with a kernel lock, which is released automatically when the process exits.
 public nonisolated struct OTAInstallState {
     public enum JournalError: Error, Equatable {
-        case unsafeStorage, invalidJournal, inProgress, staleBuild, wrongTransaction, persistence
+        case unsafeStorage, invalidJournal, inProgress, staleBuild, wrongTransaction, invalidPhase, persistence
+    }
+
+    public enum Phase: String, Codable, Sendable {
+        case prepared, replacing, awaitingHealth, healthy
     }
 
     public struct Pending: Codable, Equatable, Sendable {
         public let id: UUID
         public let build: UInt64
+        public fileprivate(set) var phase: Phase
     }
 
     private struct Journal: Codable {
@@ -43,10 +48,34 @@ public nonisolated struct OTAInstallState {
         try locked { journal in
             guard journal.pending == nil else { throw JournalError.inProgress }
             guard build > max(journal.acceptedBuild, installedBuild) else { throw JournalError.staleBuild }
-            let pending = Pending(id: UUID(), build: build)
+            let pending = Pending(id: UUID(), build: build, phase: .prepared)
             journal.pending = pending
             try persist(journal)
             return pending
+        }
+    }
+
+    public func beginReplacement(_ transaction: Pending) throws -> Pending {
+        try advance(transaction, from: .prepared, to: .replacing)
+    }
+
+    public func awaitHealth(_ transaction: Pending) throws -> Pending {
+        try advance(transaction, from: .replacing, to: .awaitingHealth)
+    }
+
+    public func recordHealthy(_ transaction: Pending) throws -> Pending {
+        try advance(transaction, from: .awaitingHealth, to: .healthy)
+    }
+
+    private func advance(_ transaction: Pending, from: Phase, to: Phase) throws -> Pending {
+        try locked { journal in
+            guard journal.pending == transaction else { throw JournalError.wrongTransaction }
+            guard transaction.phase == from else { throw JournalError.invalidPhase }
+            var next = transaction
+            next.phase = to
+            journal.pending = next
+            try persist(journal)
+            return next
         }
     }
 
@@ -66,6 +95,7 @@ public nonisolated struct OTAInstallState {
         try locked { journal in
             guard journal.pending == transaction else { throw JournalError.wrongTransaction }
             if commit {
+                guard transaction.phase == .healthy else { throw JournalError.invalidPhase }
                 journal.acceptedBuild = max(journal.acceptedBuild, transaction.build)
             }
             journal.pending = nil
