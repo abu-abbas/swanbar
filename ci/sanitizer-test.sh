@@ -44,10 +44,12 @@ qemu="$(command -v qemu-system-aarch64)"
 work="$(mktemp -d /private/tmp/swanbar-ci.XXXXXX)"
 vm_pidfile="$work/gateway.pid"
 vmnet_pidfile="$work/vmnet.pid"
+direct_pidfile="$work/direct-link.pid"
 esp_pidfile="$work/esp.pid"
 client_started=0
 vm_launcher=""
 vmnet_launcher=""
+direct_launcher=""
 esp_launcher=""
 
 client_swanctl() { sudo "$swanctl" "$@" --uri "$client_uri"; }
@@ -117,6 +119,9 @@ cleanup() {
   if [ -n "$vmnet_launcher" ]; then
     stop_test_process "$vmnet_launcher" "$vmnet_pidfile"
   fi
+  if [ -n "$direct_launcher" ]; then
+    stop_test_process "$direct_launcher" "$direct_pidfile"
+  fi
   if [ "$status" -ne 0 ]; then
     while IFS= read -r file; do
       if sudo test -s "$file"; then
@@ -124,7 +129,7 @@ cleanup() {
         sudo tail -n 250 "$file"
         echo "::endgroup::"
       fi
-    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work/gateway-vmnet-host.log" "$work/gateway-socket_vmnet.log" "$work/vmnet.log" "$work/esp.log"; sudo find "$work/asan" -type f)
+    done < <(printf '%s\n' "$work/client.out" "$work/client.log" "$work"/gateway-*.log "$work/vmnet.log" "$work/direct-link.log" "$work/esp.log"; sudo find "$work/asan" -type f)
   fi
   sudo rm -rf "$work"
   exit "$status"
@@ -153,7 +158,7 @@ wait_until() {
 # The host-only layer carries raw IPsec packets. TCG avoids a dependency on
 # nested hardware virtualization on hosted ARM64.
 start_gateway() {
-  local backend="$1" netdev socket_bin vmnet_socket
+  local backend="$1" netdev socket_bin vmnet_socket direct_socket net_device=virtio-net-pci,netdev=hostnet
   local -a launch_qemu
   echo "Launching QEMU with TCG and $backend"
   case "$backend" in
@@ -175,13 +180,24 @@ start_gateway() {
       launch_qemu=("$socket_bin/socket_vmnet_client" "$vmnet_socket" "$qemu")
       netdev=socket,id=hostnet,fd=3
       ;;
+    direct-utun)
+      direct_socket="$work/direct-link.sock"
+      sudo /bin/sh -c 'echo "$$" > "$1"; shift; exec /usr/bin/python3 "$@"' sh \
+        "$direct_pidfile" "$(dirname "$0")/vpn-direct-link.py" "$direct_socket" > "$work/direct-link.log" 2>&1 &
+      direct_launcher=$!
+      wait_until 10 test -S "$direct_socket" || { echo "::error::Direct utun link could not start"; exit 1; }
+      launch_qemu=(sudo "$qemu")
+      netdev="stream,id=hostnet,server=off,addr.type=unix,addr.path=$direct_socket"
+      net_device="$net_device,mac=52:54:00:12:34:56,csum=off,guest_csum=off"
+      guest_args="$guest_args swanbar_direct_link=1"
+      ;;
     *) echo "::error::Unknown QEMU network backend: $backend"; exit 1 ;;
   esac
   "${launch_qemu[@]}" -machine virt -cpu max -accel tcg,thread=multi -smp 2 -m 512 \
     -nodefaults -display none -serial stdio -no-reboot -pidfile "$vm_pidfile" \
     -kernel "$gateway_out/kernel" -initrd "$gateway_out/initramfs.gz" \
     -append "$guest_args" \
-    -netdev "$netdev" -device virtio-net-pci,netdev=hostnet > "$work/gateway-$backend.log" 2>&1 &
+    -netdev "$netdev" -device "$net_device" > "$work/gateway-$backend.log" 2>&1 &
   vm_launcher=$!
 }
 
@@ -203,6 +219,8 @@ native_network_failed() {
 }
 
 backend="${SWANBAR_VM_BACKEND:-vmnet-host}"
+if [ "${SWANBAR_CI_DIRECT_LINK:-0}" = 1 ]; then backend=direct-utun; fi
+sw_vers
 start_gateway "$backend"
 if ! wait_for_gateway; then
   if [ "$backend" = vmnet-host ] && [ "${SWANBAR_VM_SOCKET_FALLBACK:-0}" = 1 ] && native_network_failed; then

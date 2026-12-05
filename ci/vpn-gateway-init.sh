@@ -18,6 +18,10 @@ ip link set lo up
 ip link set eth0 up
 ip addr add "$outer/24" dev eth0
 ip addr add "$inner/32" dev lo
+if grep -qw swanbar_direct_link=1 /proc/cmdline; then
+    # The point-to-point peer has a static address and needs no ARP relay.
+    ip neigh replace 192.168.106.1 lladdr 02:00:00:00:00:01 nud permanent dev eth0
+fi
 
 cat > /run/strongswan.conf <<'CONF'
 charon {
