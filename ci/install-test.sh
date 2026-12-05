@@ -136,9 +136,12 @@ clean)
   preflight_output="$(sudo "$helper" --ota-preflight 2>&1)" || preflight_status=$?
   check "root OTA preflight rejects missing metadata descriptors" test "$preflight_status" -eq 1
   check "root OTA preflight identifies missing input" grep -Fq "Invalid OTA metadata descriptor or size" <<< "$preflight_output"
-  check "signed installer records the installed build baseline" test \
-    "$(sudo cat "$root/config/installed-build")" = \
-    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
+  expected_baseline="$(printf '%s\n' \
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" \
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" \
+    "$(bundle_cdhash "$app")")"
+  check "signed installer records one build, version and CDHash baseline" test \
+    "$(sudo cat "$root/config/installed-release")" = "$expected_baseline"
 
   check "installing the same app again is a no-op that succeeds" install_app
   verify_installed
@@ -212,6 +215,7 @@ quarantine)
   # A correctly signed fixture can fail at the final engine check. Verify the
   # previous app and privileged jobs are restored and still usable.
   before="$(shasum -a 256 "$app/Contents/_CodeSignature/CodeResources")"
+  previous_baseline="$(sudo cat "$root/config/installed-release")"
   broken="$fixture/Broken/SwanBar.app"
   mkdir "$fixture/Broken"
   ditto "$bundle" "$broken"
@@ -226,6 +230,9 @@ quarantine)
   check "failure occurred in the engine health check" grep -Fq "charon didn't load the ci-missing-plugin plugin" <<< "$output"
   check "the prior install was restored" grep -Fq "the previous install is back in place" <<< "$output"
   check "rollback restored the previous signed app" test "$(shasum -a 256 "$app/Contents/_CodeSignature/CodeResources")" = "$before"
+  check "rollback restored the complete authenticated baseline" test \
+    "$(sudo cat "$root/config/installed-release")" = "$previous_baseline"
+
   app_src="$bundle"
   verify_installed
 
