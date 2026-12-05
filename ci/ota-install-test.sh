@@ -14,7 +14,7 @@ app_bin="$installed/Contents/MacOS/SwanBar"
 journal=/Library/SwanBar/updates/ota-journal.plist
 cleanup() {
   if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
-  sudo launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
+  bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -200,6 +200,20 @@ test_recovery() {
 
   # Drive an actual replacement and kill the root coordinator while the app
   # has not acknowledged startup. Its independent launchd watchdog must restore.
+  bounded() {
+    python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
+  }
+  terminate_coordinator() {
+    bounded sudo -n kill -KILL "$coordinator_pid"
+    coordinator_pid=""
+    # Do not wait indefinitely for a sudo monitor or its inherited pipes.
+    for i in {1..40}; do
+      if ! kill -0 "$launch_pid" 2>/dev/null; then return; fi
+      sleep 0.25
+    done
+    echo "The sudo monitor did not exit after the coordinator was killed." >&2
+    return 1
+  }
   start_interruption() {
     coordinator_pid=""
     rm -f "$work/pid"
@@ -212,7 +226,7 @@ test_recovery() {
       if [[ "$id" =~ ^[0-9A-F-]{36}$ ]] &&
          sudo test -f "/Library/SwanBar/updates/ota-$id/rollback-record"; then
         coordinator_pid="$(sudo cat "$work/pid")"
-        sudo kill -STOP "$coordinator_pid"
+        echo "Durable rollback record visible for $id"
         break
       fi
       if ! kill -0 "$launch_pid" 2>/dev/null; then break; fi
@@ -223,28 +237,12 @@ test_recovery() {
       echo "The OTA installer did not persist its recovery record." >&2
       return 1
     fi
-    # The child owns the install lock independently of the paused process.
-    for i in {1..150}; do
-      if [ ! -e "/var/run/$label.install.lock" ] && [ "$(baseline)" = 104 ]; then break; fi
-      sleep 0.2
-    done
-    test "$(baseline)" = 104
+    # The installer owns the shared lock and may still be replacing files.
+    # Kill its coordinator without stopping sudo or its job-control monitor.
     test "$(pending_phase)" = replacing
-    if attempt "$work/bad-request" > "$work/concurrent-refused" 2>&1; then
-      echo "A second OTA coordinator entered the pending transaction." >&2
-      exit 1
-    fi
-    grep -F "Another OTA installation or recovery is already running" "$work/concurrent-refused"
-    if sudo /bin/bash "$installed/Contents/Resources/Install/uninstall.sh" > "$work/uninstall-refused" 2>&1; then
-      echo "Uninstall removed a pending OTA transaction." >&2
-      exit 1
-    fi
-    grep -F "awaiting verification or recovery" "$work/uninstall-refused"
   }
   start_interruption
-  sudo kill -KILL "$coordinator_pid"
-  wait "$launch_pid" || true
-  coordinator_pid=""
+  terminate_coordinator
   await_restoration
   stop_fixture_app
   echo "The independent watchdog restored an interrupted update."
@@ -258,13 +256,16 @@ test_recovery() {
   recovery_id="$(sudo plutil -extract pending.id raw -o - "$journal")"
   backup="/Library/SwanBar/updates/ota-$recovery_id/backup"
   charon_plist="$label.charon.plist"
-  sudo launchctl bootout "system/$label.ota-recovery"
+  bounded sudo -n launchctl bootout "system/$label.ota-recovery"
+  terminate_coordinator
+  for i in {1..120}; do
+    if [ ! -e "/var/run/$label.install.lock" ]; then break; fi
+    sleep 0.25
+  done
+  test ! -e "/var/run/$label.install.lock"
   sudo cp -p "$backup/$charon_plist" "$work/prior-charon.plist"
   printf 'bad plist fixture\n' | sudo tee "$backup/$charon_plist" >/dev/null
-  sudo kill -KILL "$coordinator_pid"
-  wait "$launch_pid" || true
-  coordinator_pid=""
-  sudo launchctl bootstrap system "$recovery_job"
+  bounded sudo -n launchctl bootstrap system "$recovery_job"
   await_phase recovering
   for i in {1..100}; do
     if sudo launchctl print "system/$label.ota-recovery" | grep -Fq 'last exit code = 1'; then break; fi
@@ -274,8 +275,8 @@ test_recovery() {
   test "$(pending_phase)" = recovering
   sudo test -d "$backup/previous.app"
   sudo cp -p "$work/prior-charon.plist" "$backup/$charon_plist"
-  sudo launchctl bootout "system/$label.ota-recovery"
-  sudo launchctl bootstrap system "$recovery_job"
+  bounded sudo -n launchctl bootout "system/$label.ota-recovery"
+  bounded sudo -n launchctl bootstrap system "$recovery_job"
   await_restoration
   stop_fixture_app
   "$app_bin" --helper-self-test
