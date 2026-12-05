@@ -237,11 +237,12 @@ enum OTAReplacement {
 
     private static func launch(user: uid_t, transaction: UUID) throws {
         let arguments = [
-            "asuser", String(user), "/usr/bin/sudo", "-n", "-u", "#\(user)", "/usr/bin/open", "-n",
+            "asuser", String(user), "/usr/bin/sudo", "-n", "-u", "#\(user)", "/usr/bin/open", "-n", "-a",
             PrivilegedPaths.installedApp, "--args", "--ota-startup=\(transaction.uuidString)"
         ]
-        // LaunchServices can briefly retain the just-replaced bundle. Retry
-        // EBUSY only. Authorization and Gatekeeper errors still fail closed.
+        // LaunchServices can briefly retain a reference to a replaced bundle.
+        // Retry stale-path and busy errors only while the candidate remains
+        // verified in Applications. Authorization failures still fail closed.
         for attempt in 0...4 {
             do {
                 try ProcessRunner.runChecked("/bin/launchctl", arguments, timeout: 20,
@@ -249,7 +250,9 @@ enum OTAReplacement {
                 return
             } catch let failure as ProcessRunnerError {
                 guard attempt < 4, case .failed(_, _, let output) = failure,
-                      output.contains("NSPOSIXErrorDomain Code=16 ") else { throw failure }
+                      output.contains("NSPOSIXErrorDomain Code=16 ") ||
+                      output.contains("NSPOSIXErrorDomain Code=2 ") else { throw failure }
+                _ = try OTAPrivilegedStaging.readInstalledRelease()
                 Thread.sleep(forTimeInterval: Double(attempt + 1))
             }
         }

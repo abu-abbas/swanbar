@@ -119,33 +119,7 @@ stop_fixture_app
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 "$app_bin" --engine-status
 
-# An authentic bundle whose executable exits immediately must time out and
-# restore the previous working app, helper, engine and baseline.
-mkdir "$work/broken"
-stage_app "$work/broken/SwanBar.app" 1.0.2 102
 printf '%s\n' 'import Darwin' 'exit(1)' > "$work/fail.swift"
-xcrun swiftc "$work/fail.swift" -o "$work/broken/SwanBar.app/Contents/MacOS/SwanBar"
-codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
-release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
-if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
-cat "$work/failed-startup"
-grep -E "launchctl asuser failed|did not confirm successful startup" "$work/failed-startup"
-test "$(baseline)" = 101
-sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
-"$app_bin" --helper-self-test
-
-# The installer must roll back even before relaunch when the authenticated
-# candidate engine fails its required-plugin check.
-mkdir "$work/bad-engine"
-stage_app "$work/bad-engine/SwanBar.app" 1.0.3 103
-printf '\nota-ci-missing-plugin\n' >> "$work/bad-engine/SwanBar.app/Contents/Resources/Install/required-plugins"
-codesign --force --sign - --options runtime "$work/bad-engine/SwanBar.app"
-release "$work/bad-engine/SwanBar.app" 1.0.3 103 "$work/engine-request"
-if attempt "$work/engine-request" > "$work/failed-engine" 2>&1; then exit 1; fi
-grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engine"
-test "$(baseline)" = 101
-"$app_bin" --helper-self-test
-
 # The helper can be registered in launchd without answering XPC. A signed
 # candidate with that behavior must never be considered healthy.
 mkdir "$work/bad-helper"
@@ -161,6 +135,18 @@ cat "$work/failed-helper"
 grep -F "did not confirm successful startup and engine health" "$work/failed-helper"
 test "$(baseline)" = 101
 sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+"$app_bin" --helper-self-test
+
+# The installer must roll back even before relaunch when the authenticated
+# candidate engine fails its required-plugin check.
+mkdir "$work/bad-engine"
+stage_app "$work/bad-engine/SwanBar.app" 1.0.3 103
+printf '\nota-ci-missing-plugin\n' >> "$work/bad-engine/SwanBar.app/Contents/Resources/Install/required-plugins"
+codesign --force --sign - --options runtime "$work/bad-engine/SwanBar.app"
+release "$work/bad-engine/SwanBar.app" 1.0.3 103 "$work/engine-request"
+if attempt "$work/engine-request" > "$work/failed-engine" 2>&1; then exit 1; fi
+grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engine"
+test "$(baseline)" = 101
 "$app_bin" --helper-self-test
 
 mkdir "$work/interruption"
@@ -275,3 +261,18 @@ await_restoration
 stop_fixture_app
 "$app_bin" --helper-self-test
 echo "OTA launchd recovery kept backups on failure and completed on retry."
+
+# An authentic bundle whose executable exits immediately must time out and
+# restore the previous working app, helper, engine and baseline.
+mkdir "$work/broken"
+stage_app "$work/broken/SwanBar.app" 1.0.2 102
+xcrun swiftc "$work/fail.swift" -o "$work/broken/SwanBar.app/Contents/MacOS/SwanBar"
+codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
+release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
+if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
+cat "$work/failed-startup"
+grep -E "launchctl asuser failed|did not confirm successful startup" "$work/failed-startup"
+test "$(baseline)" = 101
+sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+"$app_bin" --helper-self-test
+
