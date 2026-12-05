@@ -285,3 +285,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/install-test.sh "${{ matrix.scenario }}" build/app/SwanBar.app
+
+  ota-install:
+    name: Secure OTA lifecycle (macOS)
+    needs: app
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select newest Xcode
+        run: *select-xcode
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+          path: build
+      - name: Unzip
+        run: ditto -x -k build/SwanBar.app.zip build/app
+      - name: Exercise the privileged OTA lifecycle
+        run: bash ci/ota-install-test.sh build/app/SwanBar.app

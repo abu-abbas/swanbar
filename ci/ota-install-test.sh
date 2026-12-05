@@ -1,0 +1,118 @@
+#!/bin/bash
+# Destructive only on the disposable macOS CI runner.
+set -euo pipefail
+umask 077
+source_app="$(cd "${1:?pass the bundled app}" && pwd)"
+repo="$PWD"
+work="$(mktemp -d)"
+label=io.github.abu-abbas.SwanBar
+installed=/Applications/SwanBar.app
+privileged="/Library/PrivilegedHelperTools/$label.helper"
+app_bin="$installed/Contents/MacOS/SwanBar"
+journal=/Library/SwanBar/updates/ota-journal.json
+cleanup() {
+  sudo launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+test "$(stat -f %u /dev/console)" = "$(id -u)" || {
+  echo "OTA lifecycle test requires the macOS runner's signed-in GUI session." >&2
+  exit 1
+}
+
+# The production sources are copied into an isolated directory. The test pin
+# only exists there and is never written to a distributed app or the checkout.
+mkdir "$work/core" "$work/old" "$work/new"
+cp Package.swift "$work/core/"
+ditto SwanBar "$work/core/SwanBar"
+ditto Helper "$work/core/Helper"
+ditto SwanBarTests "$work/core/SwanBarTests"
+cat > "$work/key.swift" <<'SWIFT'
+import CryptoKit
+import Foundation
+let key = Curve25519.Signing.PrivateKey()
+try key.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+print(key.publicKey.rawRepresentation.base64EncodedString())
+SWIFT
+pin="$(xcrun swift "$work/key.swift" "$work/key")"
+sed -E "s@private static let productionKeyBase64 = .*@private static let productionKeyBase64 = \"$pin\"@" \
+  SwanBar/OTAReleaseTrust.swift > "$work/core/SwanBar/OTAReleaseTrust.swift"
+swift build --package-path "$work/core" -c release --product SwanBarHelper
+helper="$(swift build --package-path "$work/core" -c release --show-bin-path)/SwanBarHelper"
+xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift \
+  "$work/core/SwanBar/OTAReleaseTrust.swift" tools/SignOTA.swift -o "$work/sign"
+printf '%s\n' "End-to-end OTA CI fixture." > "$work/notes"
+
+stage_app() {
+  local output="$1" version="$2" build="$3" helper_path
+  ditto "$source_app" "$output"
+  helper_path="$output/Contents/Library/LaunchServices/$label.helper"
+  install -m 755 "$helper" "$helper_path"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$output/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$output/Contents/Info.plist"
+  codesign --force --sign - --identifier "$label.helper" --options runtime "$helper_path"
+  codesign --force --sign - --options runtime "$output"
+  codesign --verify --deep --strict "$output"
+}
+release() {
+  local app="$1" version="$2" build="$3" request="$4" archive
+  mkdir -m 700 "$request"
+  archive="$work/SwanBar-$version-ota.zip"
+  python3 tools/pack-ota.py "$app" "$archive"
+  SWANBAR_OTA_SIGNING_KEY="$(cat "$work/key")" "$work/sign" \
+    "$version" "$build" "$archive" "$request" "$work/notes"
+  mv "$request/manifest.json" "$request/manifest"
+  mv "$request/manifest.sig" "$request/signature"
+  mv "$archive" "$request/archive"
+  chmod 600 "$request/"*
+}
+baseline() { sudo sed -n '1p' /Library/SwanBar/config/installed-release; }
+attempt() { sudo "$privileged" --ota-install "$1"; }
+
+stage_app "$work/old/SwanBar.app" 1.0.0 100
+stage_app "$work/new/SwanBar.app" 1.0.1 101
+release "$work/new/SwanBar.app" 1.0.1 101 "$work/request"
+sudo /bin/bash "$work/old/SwanBar.app/Contents/Resources/Install/install.sh" "$work/old/SwanBar.app"
+test "$(baseline)" = 100
+
+sudo launchctl kickstart "system/$label.charon"
+for i in {1..20}; do
+  if sudo launchctl print "system/$label.charon" | grep -q 'pid ='; then break; fi
+  sleep 0.5
+done
+if attempt "$work/request" > "$work/active" 2>&1; then exit 1; fi
+grep -F "Disconnect the VPN" "$work/active"
+sudo launchctl kill SIGTERM "system/$label.charon"
+for i in {1..40}; do
+  if ! sudo launchctl print "system/$label.charon" | grep -q 'pid ='; then break; fi
+  sleep 0.5
+done
+
+cp -p "$work/request/archive" "$work/original"
+printf x >> "$work/request/archive"
+if attempt "$work/request" > "$work/tampered" 2>&1; then exit 1; fi
+grep -F "artifactSizeMismatch" "$work/tampered"
+test "$(baseline)" = 100
+mv "$work/original" "$work/request/archive"
+
+attempt "$work/request"
+test "$(baseline)" = 101
+sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+"$app_bin" --engine-status
+
+# An authentic bundle whose executable exits immediately must time out and
+# restore the previous working app, helper, engine and baseline.
+mkdir "$work/broken"
+stage_app "$work/broken/SwanBar.app" 1.0.2 102
+printf '%s\n' 'import Darwin' 'exit(1)' > "$work/fail.swift"
+xcrun swiftc "$work/fail.swift" -o "$work/broken/SwanBar.app/Contents/MacOS/SwanBar"
+codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
+release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
+if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
+cat "$work/failed-startup"
+grep -F "did not confirm successful startup" "$work/failed-startup"
+test "$(baseline)" = 101
+sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+"$app_bin" --helper-self-test
+
+echo "OTA release verification, active engine exclusion, successful install and failed startup rollback passed."
