@@ -3,7 +3,16 @@ import Foundation
 
 @main
 struct SignOTA {
-    static func main() throws {
+    static func main() {
+        do {
+            try sign()
+        } catch {
+            FileHandle.standardError.write(Data("SwanBar OTA signing failed: \(type(of: error))\n".utf8))
+            exit(1)
+        }
+    }
+
+    private static func sign() throws {
         let arguments = CommandLine.arguments
         guard arguments.count == 6, let build = UInt64(arguments[2]), build > 0 else {
             throw Failure.invalidArguments
