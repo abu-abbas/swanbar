@@ -12,6 +12,9 @@ installed=/Applications/SwanBar.app
 privileged="/Library/PrivilegedHelperTools/$label.helper"
 app_bin="$installed/Contents/MacOS/SwanBar"
 journal=/Library/SwanBar/updates/ota-journal.plist
+bounded() {
+  python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
+}
 cleanup() {
   if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
   bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
@@ -203,9 +206,6 @@ test_recovery() {
 
   # Drive an actual replacement and kill the root coordinator while the app
   # has not acknowledged startup. Its independent launchd watchdog must restore.
-  bounded() {
-    python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
-  }
   terminate_coordinator() {
     bounded sudo -n kill -KILL "$coordinator_pid"
     coordinator_pid=""
