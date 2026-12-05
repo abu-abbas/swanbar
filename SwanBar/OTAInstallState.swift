@@ -9,7 +9,7 @@ public nonisolated struct OTAInstallState {
     }
 
     public enum Phase: String, Codable, Sendable {
-        case prepared, replacing, awaitingHealth, healthy
+        case prepared, replacing, awaitingHealth, healthy, recovering
     }
 
     public struct Pending: Codable, Equatable, Sendable {
@@ -67,6 +67,18 @@ public nonisolated struct OTAInstallState {
         try advance(transaction, from: .awaitingHealth, to: .healthy)
     }
 
+    public func beginRecovery(_ transaction: Pending) throws -> Pending {
+        try locked { journal in
+            guard journal.pending == transaction else { throw JournalError.wrongTransaction }
+            guard transaction.phase != .healthy else { throw JournalError.invalidPhase }
+            var next = transaction
+            next.phase = .recovering
+            journal.pending = next
+            try persist(journal)
+            return next
+        }
+    }
+
     private func advance(_ transaction: Pending, from: Phase, to: Phase) throws -> Pending {
         try locked { journal in
             guard journal.pending == transaction else { throw JournalError.wrongTransaction }
@@ -97,6 +109,8 @@ public nonisolated struct OTAInstallState {
             if commit {
                 guard transaction.phase == .healthy else { throw JournalError.invalidPhase }
                 journal.acceptedBuild = max(journal.acceptedBuild, transaction.build)
+            } else {
+                guard transaction.phase == .recovering else { throw JournalError.invalidPhase }
             }
             journal.pending = nil
             try persist(journal)

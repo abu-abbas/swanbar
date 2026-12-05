@@ -38,7 +38,8 @@ final class OTAInstallStateTests: XCTestCase {
         }
         let interrupted = try state.beginReplacement(next)
         XCTAssertEqual(try reopened.pending(), interrupted)
-        try reopened.recordRecovery(interrupted)
+        let recovering = try reopened.beginRecovery(interrupted)
+        try state.recordRecovery(recovering)
         XCTAssertEqual(try state.floor(installedBuild: 10), 12)
         XCTAssertNil(try state.pending())
     }

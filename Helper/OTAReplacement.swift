@@ -51,7 +51,7 @@ enum OTAReplacement {
                     for _ in 0..<120 {
                         if let current = try state.pending(), current.id == transaction.id, current.phase == .healthy {
                             try state.commitHealthy(current)
-                            finish(directory, fromRecoveryJob: false)
+                            finish(directory)
                             return
                         }
                         Thread.sleep(forTimeInterval: 0.5)
@@ -64,9 +64,9 @@ enum OTAReplacement {
                     }
                     do {
                         if try state.pending()?.id == id {
-                            try recover(fromRecoveryJob: false)
+                            try recover()
                         } else {
-                            finish(directory, fromRecoveryJob: false)
+                            finish(directory)
                         }
                     }
                     catch let recovery { throw HelperFailure("Update failed: \(error)\nRecovery remains pending: \(recovery)") }
@@ -81,9 +81,9 @@ enum OTAReplacement {
         try exclusively {
             let pending = try state.pending()
             if pending?.id == id {
-                try recover(fromRecoveryJob: true)
+                try recover()
             } else if pending == nil {
-                finish(workspace(id), fromRecoveryJob: true)
+                finish(workspace(id))
             }
         }
     }
@@ -101,23 +101,47 @@ enum OTAReplacement {
         _ = try state.recordHealthy(pending)
     }
 
-    private static func recover(fromRecoveryJob: Bool) throws {
-        guard let pending = try state.pending() else { return }
+    private static func recover() throws {
+        // Acquire the engine lock before deciding whether a health check won
+        // the race. Once recovering is durable, a late acknowledgement fails.
+        let pending: OTAInstallState.Pending? = try withEngineLock {
+            guard let current = try state.pending() else { return nil }
+            if current.phase == .healthy {
+                try state.commitHealthy(current)
+                return current
+            }
+            return try state.beginRecovery(current)
+        }
+        guard let pending else { return }
         let directory = workspace(pending.id)
-        if pending.phase == .healthy {
-            // Health was confirmed before the original process was interrupted.
-            try state.commitHealthy(pending)
-        } else {
+        if pending.phase == .recovering {
             if FileManager.default.fileExists(atPath: directory.appendingPathComponent("rollback-record").path) {
                 try installer(pending, recovering: true, app: nil)
             }
-            try EngineManager.acquireInstallationLock(allowPendingOTA: true)
-            defer { EngineManager.releaseInstallationLock() }
-            _ = try OTAPrivilegedStaging.readInstalledRelease()
-            try checkEngine()
-            try state.recordRecovery(pending)
+            try withEngineLock {
+                _ = try OTAPrivilegedStaging.readInstalledRelease()
+                try checkEngine()
+                try state.recordRecovery(pending)
+            }
         }
-        finish(directory, fromRecoveryJob: fromRecoveryJob)
+        finish(directory)
+    }
+
+    private static func withEngineLock<T>(_ operation: () throws -> T) throws -> T {
+        // A terminated coordinator may have left its installer child running.
+        // That child owns shlock until it exits. Never recover concurrently.
+        let deadline = ProcessInfo.processInfo.systemUptime + 90
+        while true {
+            do {
+                try EngineManager.acquireInstallationLock(allowPendingOTA: true)
+                break
+            } catch {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw error }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+        }
+        defer { EngineManager.releaseInstallationLock() }
+        return try operation()
     }
 
     private static func checkEngine() throws {
@@ -167,18 +191,16 @@ enum OTAReplacement {
                                      environment: EngineManager.environment)
     }
 
-    private static func finish(_ directory: URL, fromRecoveryJob: Bool) {
+    private static func finish(_ directory: URL) {
         try? FileManager.default.removeItem(atPath: plist)
-        if !fromRecoveryJob {
-            _ = try? ProcessRunner.run("/bin/launchctl", ["bootout", "system/\(label)"], timeout: 15,
-                                       environment: EngineManager.environment)
-        }
         try? FileManager.default.removeItem(at: directory)
+        _ = try? ProcessRunner.run("/bin/launchctl", ["bootout", "system/\(label)"], timeout: 15,
+                                   environment: EngineManager.environment)
     }
 
     private static func consoleUser() throws -> uid_t {
         var info = stat()
-        guard stat("/dev/console", &info) == 0, info.st_uid >= 501 else {
+        guard lstat("/dev/console", &info) == 0, info.st_uid >= 501 else {
             throw HelperFailure("A signed-in macOS user is required to relaunch SwanBar.")
         }
         return info.st_uid
