@@ -271,19 +271,30 @@ test_recovery() {
   charon_plist="$label.charon.plist"
   bounded sudo -n launchctl bootout "system/$label.ota-recovery"
   terminate_coordinator
+  # A killed process may leave a stale shlock pathname. Acquire the
+  # lock with the same primitive so the fixture never races the installer.
+  lock="/var/run/$label.install.lock"
+  acquired=false
   for i in {1..120}; do
-    if [ ! -e "/var/run/$label.install.lock" ]; then break; fi
+    if sudo shlock -f "$lock" -p "$$"; then acquired=true; break; fi
     sleep 0.25
   done
-  test ! -e "/var/run/$label.install.lock"
+  if [ "$acquired" != true ]; then
+    echo "Installer still owns the lock after coordinator termination." >&2
+    cat "$work/interrupted"
+    return 1
+  fi
   sudo cp -p "$backup/$charon_plist" "$work/prior-charon.plist"
   printf 'bad plist fixture\n' | sudo tee "$backup/$charon_plist" >/dev/null
+  sudo rm -f "$lock"
+  echo "Reboot fixture restarting watchdog with an invalid backup plist."
   bounded sudo -n launchctl bootstrap system "$recovery_job"
   await_phase recovering
   for i in {1..100}; do
     if sudo launchctl print "system/$label.ota-recovery" | grep -Fq 'last exit code = 1'; then break; fi
     sleep 0.25
   done
+  sudo cat "/Library/SwanBar/updates/ota-$recovery_id/recovery.log"
   sudo launchctl print "system/$label.ota-recovery" | grep -F 'last exit code = 1'
   test "$(pending_phase)" = recovering
   sudo test -d "$backup/previous.app"
