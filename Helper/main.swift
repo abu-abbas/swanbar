@@ -15,6 +15,16 @@ if CommandLine.arguments.contains("--version") {
     exit(0)
 }
 
+if CommandLine.arguments == [CommandLine.arguments[0], "--ota-preflight"] {
+    do {
+        try OTAPreflight.run()
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("SwanBar OTA preflight: \(error)\n".utf8))
+        exit(1)
+    }
+}
+
 let listenerDelegate = HelperListenerDelegate()
 let listener = NSXPCListener(machServiceName: PrivilegedPaths.machServiceName)
 listener.delegate = listenerDelegate

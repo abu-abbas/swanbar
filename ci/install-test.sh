@@ -127,6 +127,19 @@ clean)
   check "helper refuses to start charon during installation" test "$blocked_status" -eq 1
   check "helper identifies an installation lock conflict" grep -Fq "setup or a VPN operation is already in progress" <<< "$blocked_output"
   check "lock conflict left charon stopped" test -z "$(job_pid "$label.charon")"
+  helper="/Library/PrivilegedHelperTools/$label.helper"
+  preflight_status=0
+  preflight_output="$("$helper" --ota-preflight 2>&1)" || preflight_status=$?
+  check "OTA preflight rejects non-root execution" test "$preflight_status" -eq 1
+  check "non-root OTA preflight identifies the authorization failure" grep -Fq "requires root authorization" <<< "$preflight_output"
+  preflight_status=0
+  preflight_output="$(sudo "$helper" --ota-preflight 2>&1)" || preflight_status=$?
+  check "root OTA preflight rejects missing metadata descriptors" test "$preflight_status" -eq 1
+  check "root OTA preflight identifies missing input" grep -Fq "Invalid OTA metadata descriptor or size" <<< "$preflight_output"
+  check "signed installer records the installed build baseline" test \
+    "$(sudo cat "$root/config/installed-build")" = \
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
+
   check "installing the same app again is a no-op that succeeds" install_app
   verify_installed
   verify_idle_exit
