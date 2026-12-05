@@ -28,6 +28,7 @@ let package = Package(
                 "InstallationVerifier.swift",
                 "HelperProtocol.swift",
                 "LegacyStrongSwan.swift",
+                "OTARelease.swift",
             ]
         ),
         .executableTarget(
