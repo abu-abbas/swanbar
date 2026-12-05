@@ -16,9 +16,9 @@ final class OTAReleaseTests: XCTestCase {
         """.utf8)
         let signature = try key.signature(for: payload)
         func verify(_ bytes: Data = payload, key publicKey: Curve25519.Signing.PublicKey = key.publicKey,
-                    floor: UInt64 = 19, architecture: String = "arm64", major: Int = 27,
+                    floor: UInt64 = 19, installedVersion: String = "1.0", architecture: String = "arm64", major: Int = 27,
                     now: Date = Date(timeIntervalSince1970: 0)) throws -> OTARelease {
-            try OTARelease.authenticate(bytes, signature: signature, key: publicKey, buildFloor: floor,
+            try OTARelease.authenticate(bytes, signature: signature, key: publicKey, buildFloor: floor, installedVersion: installedVersion,
                                         architecture: architecture,
                                         osVersion: .init(majorVersion: major, minorVersion: 0, patchVersion: 0), now: now)
         }
@@ -27,6 +27,7 @@ final class OTAReleaseTests: XCTestCase {
         assertFailure(.invalidSignature, try verify(key: Curve25519.Signing.PrivateKey().publicKey))
         assertFailure(.staleRelease, try verify(floor: 20))
         assertFailure(.staleRelease, try verify(floor: 21))
+        assertFailure(.staleRelease, try verify(installedVersion: "2.1.0"))
         assertFailure(.incompatibleRelease, try verify(architecture: "x86_64"))
         assertFailure(.incompatibleRelease, try verify(major: 26))
         assertFailure(.staleRelease, try verify(now: Date(timeIntervalSince1970: 2_000_000_000)))

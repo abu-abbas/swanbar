@@ -81,7 +81,7 @@ struct SoftwareUpdateSettings: View {
                 return
             }
             status = "Checking for updates…"
-            candidate = try await OTADownload.latest(installedBuild: installedBuild)
+            candidate = try await OTADownload.latest(installedBuild: installedBuild, installedVersion: version)
             status = nil
         }
     }

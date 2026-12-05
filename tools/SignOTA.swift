@@ -67,7 +67,7 @@ struct SignOTA {
         // Self-check the candidate against the pinned public key and exact artifact.
         let signature = try key.signature(for: manifest)
         let release = try OTARelease.authenticate(
-            manifest, signature: signature, key: pin, buildFloor: build - 1, architecture: "arm64",
+            manifest, signature: signature, key: pin, buildFloor: build - 1, installedVersion: version, architecture: "arm64",
             osVersion: ProcessInfo.processInfo.operatingSystemVersion, now: now
         )
         let snapshot = try release.verifiedArtifact(copying: file)

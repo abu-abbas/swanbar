@@ -11,11 +11,12 @@ public nonisolated enum OTAPrivilegedStaging {
         action: (OTARelease, URL) throws -> T
     ) throws -> T {
         let installedBuild = try readInstalledBuild()
+        let installedVersion = try readBaseline("installed-version", limit: 32)
         let state = OTAInstallState.system
         guard try state.pending() == nil else { throw OTAInstallState.JournalError.inProgress }
         let release = try OTARelease.authenticate(
             manifest, signature: signature, key: OTAReleaseTrust.productionKey(),
-            buildFloor: state.floor(installedBuild: installedBuild), architecture: "arm64",
+            buildFloor: state.floor(installedBuild: installedBuild), installedVersion: installedVersion, architecture: "arm64",
             osVersion: ProcessInfo.processInfo.operatingSystemVersion
         )
         let snapshot = try release.verifiedArtifact(copying: archive)
@@ -41,12 +42,18 @@ public nonisolated enum OTAPrivilegedStaging {
     }
 
     public static func readInstalledBuild() throws -> UInt64 {
+        let value = try readBaseline("installed-build", limit: 19)
+        guard let build = UInt64(value), build > 0 else { throw StagingError.unavailableBuild }
+        return build
+    }
+
+    private static func readBaseline(_ name: String, limit: Int) throws -> String {
         guard geteuid() == 0,
               [PrivilegedPaths.root, PrivilegedPaths.config, PrivilegedPaths.updates]
                 .allSatisfy({ InstallationVerifier.problems(atFile: $0).isEmpty }) else {
             throw StagingError.untrustedInstallation
         }
-        let path = "\(PrivilegedPaths.config)/installed-build"
+        let path = "\(PrivilegedPaths.config)/\(name)"
         let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { throw StagingError.unavailableBuild }
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -55,11 +62,10 @@ public nonisolated enum OTAPrivilegedStaging {
         guard fstat(descriptor, &information) == 0, information.st_mode & S_IFMT == S_IFREG,
               information.st_uid == 0, information.st_mode & 0o7777 == 0o600,
               information.st_nlink == 1,
-              let bytes = try file.read(upToCount: 32), bytes.count <= 19,
-              let value = String(data: bytes, encoding: .ascii), value.hasSuffix("\n"),
-              let build = UInt64(value.dropLast()), build > 0 else {
+              let bytes = try file.read(upToCount: limit + 1), bytes.count <= limit,
+              let value = String(data: bytes, encoding: .ascii), value.hasSuffix("\n") else {
             throw StagingError.unavailableBuild
         }
-        return build
+        return String(value.dropLast())
     }
 }

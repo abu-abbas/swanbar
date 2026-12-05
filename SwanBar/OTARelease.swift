@@ -24,7 +24,7 @@ public nonisolated struct OTARelease: Decodable, Sendable {
 
     public static func authenticate(
         _ payload: Data, signature: Data, key: Curve25519.Signing.PublicKey,
-        buildFloor: UInt64, architecture: String, osVersion: OperatingSystemVersion, now: Date = Date()
+        buildFloor: UInt64, installedVersion: String, architecture: String, osVersion: OperatingSystemVersion, now: Date = Date()
     ) throws -> Self {
         guard payload.count <= 65_536, signature.count == 64,
               key.isValidSignature(signature, for: payload) else {
@@ -36,7 +36,8 @@ public nonisolated struct OTARelease: Decodable, Sendable {
             throw VerificationError.invalidMetadata
         }
         let filename = "SwanBar-\(release.version)-ota.zip"
-        guard release.schemaVersion == 1, parseVersion(release.version) != nil,
+        guard release.schemaVersion == 1, let version = parseVersion(release.version),
+              let installed = parseVersion(OTAApplication.normalizeMinimumOS(installedVersion)),
               let minimum = parseVersion(release.minimumMacOS),
               release.artifactFilename == filename,
               release.artifactURL == "https://github.com/abu-abbas/swanbar/releases/download/v\(release.version)/\(filename)",
@@ -44,7 +45,7 @@ public nonisolated struct OTARelease: Decodable, Sendable {
               release.sha256.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil else {
             throw VerificationError.invalidMetadata
         }
-        guard release.build > buildFloor, release.expiresAt > now else {
+        guard release.build > buildFloor, !version.lexicographicallyPrecedes(installed), release.expiresAt > now else {
             throw VerificationError.staleRelease
         }
         let running = [osVersion.majorVersion, osVersion.minorVersion, osVersion.patchVersion]

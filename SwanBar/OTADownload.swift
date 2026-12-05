@@ -11,7 +11,7 @@ public nonisolated enum OTADownload {
 
     private static let releaseBase = "https://github.com/abu-abbas/swanbar/releases/latest/download"
 
-    public static func latest(installedBuild: UInt64) async throws -> Candidate {
+    public static func latest(installedBuild: UInt64, installedVersion: String) async throws -> Candidate {
         let key = try OTAReleaseTrust.productionKey()
         let manifest = try await smallAsset("manifest.json", limit: 65_536)
         let signature = try await smallAsset("manifest.sig", limit: 64)
@@ -21,7 +21,7 @@ public nonisolated enum OTADownload {
         let architecture = "unsupported"
         #endif
         let release = try OTARelease.authenticate(
-            manifest, signature: signature, key: key, buildFloor: installedBuild, architecture: architecture,
+            manifest, signature: signature, key: key, buildFloor: installedBuild, installedVersion: installedVersion, architecture: architecture,
             osVersion: ProcessInfo.processInfo.operatingSystemVersion
         )
         return Candidate(release: release, manifest: manifest, signature: signature)
