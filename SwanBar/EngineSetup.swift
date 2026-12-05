@@ -140,6 +140,40 @@ nonisolated enum EngineSetup {
         throw InstallError.failed(output.isEmpty ? "The installer exited with status \(result.exitCode)." : output)
     }
 
+    static func installUpdate(_ candidate: OTADownload.Candidate, snapshot: FileHandle) throws {
+        guard state() == .ready, runningEngines().isEmpty else {
+            throw InstallError.failed("Disconnect the VPN and finish engine setup before updating.")
+        }
+        let request = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: request, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: request) }
+        for (name, data) in [("manifest", candidate.manifest), ("signature", candidate.signature)] {
+            let path = request.appendingPathComponent(name).path
+            guard FileManager.default.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw InstallError.failed("Could not stage the update metadata.")
+            }
+        }
+        let path = request.appendingPathComponent("archive").path
+        guard FileManager.default.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw InstallError.failed("Could not stage the update archive.")
+        }
+        let output = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        defer { try? output.close() }
+        try snapshot.seek(toOffset: 0)
+        while let data = try snapshot.read(upToCount: 1 << 20), !data.isEmpty {
+            try output.write(contentsOf: data)
+        }
+        let quotedPath = "'" + request.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let command = "\(PrivilegedPaths.helperExecutable) --ota-install \(quotedPath) 2>&1"
+        let script = "do shell script \"\(appleScriptEscape(command))\" with administrator privileges "
+            + "with prompt \"SwanBar needs permission to install the verified software update.\""
+        let result = try ProcessRunner.run("/usr/bin/osascript", ["-e", script], timeout: 900)
+        guard result.exitCode == 0 else {
+            throw InstallError.failed(result.combinedOutput)
+        }
+    }
+
     // MARK: - Helpers
 
     static func ownCDHash() -> String? {

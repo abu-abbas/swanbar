@@ -1,0 +1,370 @@
+#!/bin/bash
+# Destructive only on the disposable macOS CI runner.
+set -euo pipefail
+umask 077
+source_app="$(cd "${1:?pass the bundled app}" && pwd)"
+scenario="${2:?pass startup or recovery}"
+case "$scenario" in startup|recovery) ;; *) exit 2 ;; esac
+alternate="$(cd "${3:?pass the alternate engine}" && pwd)"
+original_id="$(cat "$source_app/Contents/Resources/Install/engine-id")"
+alternate_id="$(cat "$alternate/engine-id")"
+test "$original_id" != "$alternate_id"
+engine_root=/Library/SwanBar/engine
+work="$(mktemp -d)"
+label=io.github.abu-abbas.SwanBar
+installed=/Applications/SwanBar.app
+privileged="/Library/PrivilegedHelperTools/$label.helper"
+app_bin="$installed/Contents/MacOS/SwanBar"
+journal=/Library/SwanBar/updates/ota-journal.plist
+bounded() {
+  python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
+}
+cleanup() {
+  if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
+  bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+test "$(stat -f %u /dev/console)" = "$(id -u)" || {
+  echo "OTA lifecycle test requires the macOS runner's signed-in GUI session." >&2
+  exit 1
+}
+
+# The production sources are copied into an isolated directory. The test pin
+# only exists there and is never written to a distributed app or the checkout.
+mkdir "$work/core" "$work/old" "$work/new"
+cp Package.swift "$work/core/"
+ditto SwanBar "$work/core/SwanBar"
+ditto Helper "$work/core/Helper"
+ditto SwanBarTests "$work/core/SwanBarTests"
+cat > "$work/key.swift" <<'SWIFT'
+import CryptoKit
+import Foundation
+let key = Curve25519.Signing.PrivateKey()
+try key.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+print(key.publicKey.rawRepresentation.base64EncodedString())
+SWIFT
+pin="$(xcrun swift "$work/key.swift" "$work/key")"
+sed -E "s@private static let productionKeyBase64 = .*@private static let productionKeyBase64 = \"$pin\"@" \
+  SwanBar/OTAReleaseTrust.swift > "$work/core/SwanBar/OTAReleaseTrust.swift"
+swift build --package-path "$work/core" -c release --product SwanBarHelper
+helper="$(swift build --package-path "$work/core" -c release --show-bin-path)/SwanBarHelper"
+xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift \
+  "$work/core/SwanBar/OTAReleaseTrust.swift" tools/SignOTA.swift -o "$work/sign"
+printf '%s\n' "End-to-end OTA CI fixture." > "$work/notes"
+
+stage_app() {
+  local output="$1" version="$2" build="$3" helper_path
+  ditto "$source_app" "$output"
+  if [ "${4:-}" = alternate ]; then
+    for resource in engine-id engine.tar.gz engine.tar.gz.sha256 required-plugins check-engine.sh sbom.cdx.json; do
+      cp "$alternate/$resource" "$output/Contents/Resources/Install/$resource"
+    done
+  fi
+  helper_path="$output/Contents/Library/LaunchServices/$label.helper"
+  install -m 755 "$helper" "$helper_path"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$output/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$output/Contents/Info.plist"
+  codesign --force --sign - --identifier "$label.helper" --options runtime "$helper_path"
+  codesign --force --sign - --options runtime "$output"
+  codesign --verify --deep --strict "$output"
+}
+release() {
+  local app="$1" version="$2" build="$3" request="$4" archive
+  mkdir -m 700 "$request"
+  archive="$work/SwanBar-$version-ota.zip"
+  python3 tools/pack-ota.py "$app" "$archive"
+  SWANBAR_OTA_SIGNING_KEY="$(cat "$work/key")" "$work/sign" \
+    "$version" "$build" "$archive" "$request" "$work/notes"
+  mv "$request/manifest.json" "$request/manifest"
+  mv "$request/manifest.sig" "$request/signature"
+  mv "$archive" "$request/archive"
+  chmod 600 "$request/"*
+}
+baseline() { sudo sed -n '1p' /Library/SwanBar/config/installed-release; }
+attempt() { sudo "$privileged" --ota-install "$1"; }
+stop_fixture_app() {
+  # The CI harness invokes the coordinator directly, so it owns the GUI instance
+  # that the old application normally terminates after a successful update.
+  pkill -TERM -x SwanBar || true
+  for i in {1..40}; do
+    if ! pgrep -x SwanBar >/dev/null; then return; fi
+    sleep 0.25
+  done
+  echo "The fixture SwanBar process did not stop." >&2
+  return 1
+}
+
+stage_app "$work/old/SwanBar.app" 1.0.0 100 alternate
+stage_app "$work/new/SwanBar.app" 1.0.1 101
+release "$work/new/SwanBar.app" 1.0.1 101 "$work/request"
+sudo /bin/bash "$work/old/SwanBar.app/Contents/Resources/Install/install.sh" "$work/old/SwanBar.app"
+test "$(baseline)" = 100
+test "$(readlink "$engine_root/current")" = "versions/$alternate_id"
+sudo test -x "$engine_root/versions/$alternate_id/libexec/ipsec/charon"
+
+sudo launchctl kickstart "system/$label.charon"
+for i in {1..20}; do
+  if sudo launchctl print "system/$label.charon" | grep -q 'pid ='; then break; fi
+  sleep 0.5
+done
+if attempt "$work/request" > "$work/active" 2>&1; then exit 1; fi
+grep -F "Disconnect the VPN" "$work/active"
+sudo launchctl kill SIGTERM "system/$label.charon"
+for i in {1..40}; do
+  if ! sudo launchctl print "system/$label.charon" | grep -q 'pid ='; then break; fi
+  sleep 0.5
+done
+
+cp -p "$work/request/archive" "$work/original"
+printf x >> "$work/request/archive"
+if attempt "$work/request" > "$work/tampered" 2>&1; then exit 1; fi
+grep -F "artifactSizeMismatch" "$work/tampered"
+test "$(baseline)" = 100
+mv "$work/original" "$work/request/archive"
+
+if ! attempt "$work/request"; then
+  stat -f '%Sp %N' "$installed" "$installed/Contents/MacOS" "$app_bin"
+  sudo /usr/bin/log show --last 3m --style compact \
+    --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+  exit 1
+fi
+test "$(baseline)" = 101
+test "$(readlink "$engine_root/current")" = "versions/$original_id"
+sudo test ! -e "$engine_root/versions/$alternate_id"
+expected_engine_directory="$(stat -f '%d:%i' "$engine_root/versions/$original_id")"
+expected_engine="$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')"
+assert_restored_engine() {
+  test "$(stat -f '%d:%i' "$engine_root/versions/$original_id")" = "$expected_engine_directory"
+  test "$(readlink "$engine_root/current")" = "versions/$original_id"
+  test "$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')" = "$expected_engine"
+  test "$(cat "$engine_root/current/share/engine-id")" = "$original_id"
+  sudo test ! -e "$engine_root/versions/$alternate_id"
+  sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+  echo "Verified the exact preceding engine and accepted build floor."
+}
+test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+stop_fixture_app
+sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+"$app_bin" --engine-status
+
+test_startup() {
+  printf '%s\n' 'import Darwin' 'exit(1)' > "$work/fail.swift"
+  # The helper can be registered in launchd without answering XPC. A signed
+  # candidate with that behavior must never be considered healthy.
+  mkdir "$work/bad-helper"
+  stage_app "$work/bad-helper/SwanBar.app" 1.0.5 105 alternate
+  faulty_helper="$work/bad-helper/SwanBar.app/Contents/Library/LaunchServices/$label.helper"
+  xcrun swiftc "$work/fail.swift" -o "$faulty_helper"
+  codesign --force --sign - --identifier "$label.helper" --options runtime "$faulty_helper"
+  codesign --force --sign - --options runtime "$work/bad-helper/SwanBar.app"
+  release "$work/bad-helper/SwanBar.app" 1.0.5 105 "$work/helper-request"
+  stop_fixture_app
+  if attempt "$work/helper-request" > "$work/failed-helper" 2>&1; then exit 1; fi
+  cat "$work/failed-helper"
+  grep -F "did not confirm successful startup and engine health" "$work/failed-helper"
+  test "$(baseline)" = 101
+  assert_restored_engine
+  sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+  "$app_bin" --helper-self-test
+
+  # The installer must roll back even before relaunch when the authenticated
+  # candidate engine fails its required-plugin check.
+  mkdir "$work/bad-engine"
+  stage_app "$work/bad-engine/SwanBar.app" 1.0.3 103 alternate
+  printf '\nota-ci-missing-plugin\n' >> "$work/bad-engine/SwanBar.app/Contents/Resources/Install/required-plugins"
+  codesign --force --sign - --options runtime "$work/bad-engine/SwanBar.app"
+  release "$work/bad-engine/SwanBar.app" 1.0.3 103 "$work/engine-request"
+  if attempt "$work/engine-request" > "$work/failed-engine" 2>&1; then exit 1; fi
+  grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engine"
+  test "$(baseline)" = 101
+  assert_restored_engine
+  "$app_bin" --helper-self-test
+
+  # An authentic bundle whose executable exits immediately must time out and
+  # restore the previous working app, helper, engine and baseline.
+  mkdir "$work/broken"
+  stage_app "$work/broken/SwanBar.app" 1.0.2 102 alternate
+  xcrun swiftc "$work/fail.swift" -o "$work/broken/SwanBar.app/Contents/MacOS/SwanBar"
+  codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
+  release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
+  if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
+  cat "$work/failed-startup"
+  grep -E "launchctl asuser failed|did not confirm successful startup" "$work/failed-startup"
+  test "$(baseline)" = 101
+  assert_restored_engine
+  sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+  "$app_bin" --helper-self-test
+}
+
+test_recovery() {
+  mkdir "$work/interruption"
+  stage_app "$work/interruption/SwanBar.app" 1.0.4 104 alternate
+  printf '%s\n' 'import AppKit' 'NSApplication.shared.run()' > "$work/interruption.swift"
+  xcrun swiftc "$work/interruption.swift" -o "$work/interruption/SwanBar.app/Contents/MacOS/SwanBar"
+  codesign --force --sign - --options runtime "$work/interruption/SwanBar.app"
+  release "$work/interruption/SwanBar.app" 1.0.4 104 "$work/interruption-request"
+
+  pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
+  await_phase() {
+    for i in {1..200}; do
+      if [ "$(pending_phase)" = "$1" ]; then return; fi
+      sleep 0.25
+    done
+    echo "Timed out waiting for transaction phase $1" >&2
+    sudo plutil -p "$journal" || true
+    return 1
+  }
+  await_restoration() {
+    for i in {1..200}; do
+      if [ -z "$(pending_phase)" ] && [ "$(baseline)" = 101 ] && \
+         [ ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then return; fi
+      sleep 0.25
+    done
+    echo "Interrupted OTA was not restored" >&2
+    sudo launchctl print "system/$label.ota-recovery" 2>/dev/null || true
+    local id
+    id="$(sudo plutil -extract pending.id raw -o - "$journal" 2>/dev/null || true)"
+    if [[ "$id" =~ ^[0-9A-F-]{36}$ ]]; then
+      sudo cat "/Library/SwanBar/updates/ota-$id/recovery.log" 2>/dev/null || true
+    fi
+    return 1
+  }
+
+  # Drive an actual replacement and kill the root coordinator while the app
+  # has not acknowledged startup. Its independent launchd watchdog must restore.
+  terminate_coordinator() {
+    bounded sudo -n kill -KILL "$coordinator_pid"
+    coordinator_pid=""
+    # Do not wait indefinitely for a sudo monitor or its inherited pipes.
+    for i in {1..40}; do
+      if ! kill -0 "$launch_pid" 2>/dev/null; then return; fi
+      sleep 0.25
+    done
+    echo "The sudo monitor did not exit after the coordinator was killed." >&2
+    return 1
+  }
+  start_interruption() {
+    coordinator_pid=""
+    rm -f "$work/pid"
+    sudo /bin/bash -c 'echo "$$" > "$1"; exec "$2" --ota-install "$3"' _ \
+      "$work/pid" "$privileged" "$work/interruption-request" > "$work/interrupted" 2>&1 &
+    launch_pid=$!
+    local id=""
+    for i in {1..150}; do
+      id="$(sudo plutil -extract pending.id raw -o - "$journal" 2>/dev/null || true)"
+      if [[ "$id" =~ ^[0-9A-F-]{36}$ ]] &&
+         sudo test -f "/Library/SwanBar/updates/ota-$id/rollback-record" &&
+         [ "$(readlink "$engine_root/current")" = "versions/$alternate_id" ]; then
+        coordinator_pid="$(sudo cat "$work/pid")"
+        sudo test -x "$engine_root/versions/$original_id/libexec/ipsec/charon"
+        echo "Durable rollback record and predecessor engine visible for $id"
+        break
+      fi
+      if ! kill -0 "$launch_pid" 2>/dev/null; then break; fi
+      sleep 0.2
+    done
+    if ! [ "${coordinator_pid:-}" ] || ! sudo kill -0 "$coordinator_pid"; then
+      cat "$work/interrupted"
+      echo "The OTA installer did not persist its recovery record." >&2
+      return 1
+    fi
+    # The installer owns the shared lock and may still be replacing files.
+    # Kill its coordinator without stopping sudo or its job-control monitor.
+    case "$(pending_phase)" in replacing|awaitingHealth) ;; *) return 1 ;; esac
+    if bounded sudo -n "$privileged" --ota-install "$work/interruption-request" > "$work/concurrent-refused" 2>&1; then
+      echo "A second OTA coordinator entered the pending transaction." >&2
+      return 1
+    fi
+    grep -F "Another OTA installation or recovery is already running" "$work/concurrent-refused"
+    if bounded sudo -n /bin/bash "$work/old/SwanBar.app/Contents/Resources/Install/uninstall.sh" > "$work/uninstall-refused" 2>&1; then
+      echo "Uninstall removed a pending OTA transaction." >&2
+      return 1
+    fi
+    grep -E "awaiting verification or recovery|setup or a VPN operation is already running" "$work/uninstall-refused"
+  }
+  start_interruption
+  terminate_coordinator
+  await_restoration
+  assert_restored_engine
+  stop_fixture_app
+  echo "The independent watchdog restored an interrupted update."
+
+  # Unload the watchdog while the coordinator is alive, then start a new
+  # launchd instance from the persistent descriptor. This exercises the same
+  # startup entry point used after boot. Inject a rollback bootstrap failure
+  # and prove that a further retry can retain and then recover the same backup.
+  start_interruption
+  recovery_job="/Library/LaunchDaemons/$label.ota-recovery.plist"
+  recovery_id="$(sudo plutil -extract pending.id raw -o - "$journal")"
+  backup="/Library/SwanBar/updates/ota-$recovery_id/backup"
+  charon_plist="$label.charon.plist"
+  bounded sudo -n launchctl bootout "system/$label.ota-recovery"
+  terminate_coordinator
+  # A killed process may leave a stale shlock pathname. Acquire the
+  # lock with the same primitive so the fixture never races the installer.
+  lock="/var/run/$label.install.lock"
+  acquired=false
+  for i in {1..120}; do
+    if sudo shlock -f "$lock" -p "$$"; then acquired=true; break; fi
+    sleep 0.25
+  done
+  if [ "$acquired" != true ]; then
+    echo "Installer still owns the lock after coordinator termination." >&2
+    cat "$work/interrupted"
+    return 1
+  fi
+  sudo cp -p "$backup/$charon_plist" "$work/prior-charon.plist"
+  printf 'bad plist fixture\n' | sudo tee "$backup/$charon_plist" >/dev/null
+  sudo rm -f "$lock"
+  echo "Reboot fixture restarting watchdog with an invalid backup plist."
+  bounded sudo -n launchctl bootstrap system "$recovery_job"
+  await_phase recovering
+  for i in {1..100}; do
+    if sudo launchctl print "system/$label.ota-recovery" | grep -Fq 'last exit code = 1'; then break; fi
+    sleep 0.25
+  done
+  sudo cat "/Library/SwanBar/updates/ota-$recovery_id/recovery.log"
+  sudo launchctl print "system/$label.ota-recovery" | grep -F 'last exit code = 1'
+  test "$(pending_phase)" = recovering
+  sudo test -d "$backup/previous.app"
+  sudo cp -p "$work/prior-charon.plist" "$backup/$charon_plist"
+  bounded sudo -n launchctl bootout "system/$label.ota-recovery"
+  bounded sudo -n launchctl bootstrap system "$recovery_job"
+  await_restoration
+  assert_restored_engine
+  stop_fixture_app
+  "$app_bin" --helper-self-test
+  echo "OTA launchd recovery kept backups on failure and completed on retry."
+
+  # Restart after bootout succeeded but before either the assets or journal
+  # were removed. The regular helper must finish the durable terminal state.
+  cleanup_id="$(uuidgen)"
+  cleanup_dir="/Library/SwanBar/updates/ota-$cleanup_id"
+  sudo install -d -m 700 "$cleanup_dir"
+  sudo touch "$cleanup_dir/retained-backup"
+  # Simulate interruption after a previous rename, with another obsolete
+  # version still in the live versions directory.
+  sudo install -d -m 700 "$cleanup_dir/retired-engines/previously-retired"
+  sudo install -d -m 755 "$engine_root/versions/$alternate_id"
+  sudo touch "$engine_root/versions/$alternate_id/still-obsolete"
+  sudo /bin/bash -c '
+    /usr/libexec/PlistBuddy -c "Add :pending dict" "$1"
+    /usr/libexec/PlistBuddy -c "Add :pending:id string $2" "$1"
+    /usr/libexec/PlistBuddy -c "Add :pending:build integer 101" "$1"
+    /usr/libexec/PlistBuddy -c "Add :pending:phase string committedCleanup" "$1"
+  ' _ "$journal" "$cleanup_id"
+  sudo chmod 600 "$journal"
+  sudo test -f "$cleanup_dir/retained-backup"
+  bounded sudo -n launchctl kickstart -k "system/$label.helper"
+  await_restoration
+  assert_restored_engine
+  sudo test ! -e "$cleanup_dir"
+  sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
+  echo "The normal helper resumed committed engine pruning after confirmed deregistration."
+}
+
+case "$scenario" in
+  startup) test_startup ;;
+  recovery) test_recovery ;;
+esac

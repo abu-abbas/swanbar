@@ -16,7 +16,7 @@ public nonisolated enum PrivilegedPaths {
     public static let charonLabel = "io.github.abu-abbas.SwanBar.charon"
     public static let appBundleIdentifier = "io.github.abu-abbas.SwanBar"
     /// Raised when the XPC interface changes, so the app knows to reinstall the helper.
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
 
     public static let root = "/Library/SwanBar"
     public static let engineVersions = "\(root)/engine/versions"
@@ -57,6 +57,9 @@ public nonisolated struct HelperFailure: Error, CustomStringConvertible {
 public nonisolated protocol SwanBarHelperProtocol {
     /// Helper version, engine ID and whether charon is running, as JSON (`HelperStatus`).
     func status(reply: @escaping (Data?, String?) -> Void)
+
+    /// Confirms startup of the new trusted app and runs a privileged engine health check.
+    func confirmOTAStartup(transaction: String, reply: @escaping (String?) -> Void)
 
     /// Loads the profile (JSON-encoded `VPNProfile`) with its secrets into charon and brings
     /// the tunnel up. Replies with the DNS servers the gateway pushed.
