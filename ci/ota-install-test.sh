@@ -38,6 +38,7 @@ cp Package.swift "$work/core/"
 ditto SwanBar "$work/core/SwanBar"
 ditto Helper "$work/core/Helper"
 ditto SwanBarTests "$work/core/SwanBarTests"
+ditto SwanBarPresentationTests "$work/core/SwanBarPresentationTests"
 cat > "$work/key.swift" <<'SWIFT'
 import CryptoKit
 import Foundation

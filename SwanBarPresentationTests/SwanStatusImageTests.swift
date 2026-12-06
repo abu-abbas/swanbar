@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-@testable import SwanBarCore
+@testable import SwanBarPresentation
 
 final class SwanStatusImageTests: XCTestCase {
     @MainActor
@@ -35,7 +35,7 @@ final class SwanStatusImageTests: XCTestCase {
         let height = Int(image.size.height) * scale
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
-            samplesPerPixel: 4, hasAlpha: true, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
         ))
         // Leave the bitmap's default pixel size intact, then scale the drawing
         // context explicitly to simulate the 1x and Retina status bar.

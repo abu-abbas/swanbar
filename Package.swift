@@ -34,13 +34,16 @@ let package = Package(
                 "OTAApplication.swift",
                 "OTAReleaseTrust.swift",
                 "OTADownload.swift",
-                "SwanMark.swift",
-                "SwanMarkGeometry.swift",
-                "SwanStatusImages.swift",
                 "OTAInstallState.swift",
                 "OTAWatchdogCleanup.swift",
                 "OTAPrivilegedStaging.swift",
             ]
+        ),
+        .target(
+            name: "SwanBarPresentation",
+            path: "SwanBar",
+            exclude: ["Assets.xcassets"],
+            sources: ["SwanMark.swift", "SwanMarkGeometry.swift", "SwanStatusImages.swift"]
         ),
         .executableTarget(
             name: "SwanBarHelper",
@@ -52,6 +55,11 @@ let package = Package(
             name: "SwanBarTests",
             dependencies: ["SwanBarCore"],
             path: "SwanBarTests"
+        ),
+        .testTarget(
+            name: "SwanBarPresentationTests",
+            dependencies: ["SwanBarPresentation"],
+            path: "SwanBarPresentationTests"
         ),
     ],
     swiftLanguageModes: [.v5]
