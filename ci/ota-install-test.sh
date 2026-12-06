@@ -161,6 +161,12 @@ xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplic
 "$work/download-fixture" "http://127.0.0.1:$(cat "$work/download-port")/update.zip" "$work/request"
 kill "$download_server_pid"
 download_server_pid=
+profile_directory="$HOME/Library/Application Support/SwanBar"
+mkdir -p "$profile_directory"
+cat > "$work/profiles.json" <<'JSON'
+{"profiles":[{"id":"ota-fixture","displayName":"OTA fixture","connectionName":"swanbar-fixture","gateway":"192.0.2.1","xauthUsername":"fixture"}],"activeProfileID":"ota-fixture"}
+JSON
+cp "$work/profiles.json" "$profile_directory/profiles.json"
 # Start the real predecessor before replacement and verify a repeated launch
 # does not create a second lasting GUI process.
 open -a "$installed"
@@ -174,6 +180,7 @@ sleep 1
 open -n -a "$installed"
 sleep 1
 test "$(pgrep -x SwanBar)" = "$predecessor_pid"
+ps -o rss= -p "$predecessor_pid" | awk '{print "Predecessor app RSS (KiB): " $1}'
 if ! attempt "$work/request"; then
   stat -f '%Sp %N' "$installed" "$installed/Contents/MacOS" "$app_bin"
   sudo /usr/bin/log show --last 3m --style compact \
@@ -194,6 +201,8 @@ test "$successor_pid" != "$predecessor_pid"
 open -n -a "$installed"
 sleep 1
 test "$(pgrep -x SwanBar)" = "$successor_pid"
+ps -o rss= -p "$successor_pid" | awk '{print "Successor app RSS (KiB): " $1}'
+cmp "$work/profiles.json" "$profile_directory/profiles.json"
 test "$(baseline)" = 101
 cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
 test "$(readlink "$engine_root/current")" = "versions/$original_id"
@@ -201,6 +210,7 @@ sudo test ! -e "$engine_root/versions/$alternate_id"
 expected_engine_directory="$(stat -f '%d:%i' "$engine_root/versions/$original_id")"
 expected_engine="$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')"
 assert_restored_engine() {
+  cmp "$work/profiles.json" "$profile_directory/profiles.json"
   cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
   codesign --verify --deep --strict "$installed"
   test "$(stat -f '%d:%i' "$engine_root/versions/$original_id")" = "$expected_engine_directory"
@@ -280,8 +290,27 @@ test_startup() {
   mkdir "$work/second"
   stage_app "$work/second/SwanBar.app" 1.0.6 106 alternate
   release "$work/second/SwanBar.app" 1.0.6 106 "$work/second-request"
-  attempt "$work/second-request"
+  open -a "$installed"
+  for i in {1..40}; do
+    crashing_pid="$(pgrep -x SwanBar || true)"
+    if [[ "$crashing_pid" =~ ^[0-9]+$ ]]; then break; fi
+    sleep 0.25
+  done
+  [[ "$crashing_pid" =~ ^[0-9]+$ ]]
+  attempt "$work/second-request" >"$work/second-install" 2>&1 &
+  second_installer=$!
+  for i in {1..150}; do
+    if [ -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then break; fi
+    kill -0 "$second_installer" 2>/dev/null || break
+    sleep 0.2
+  done
+  test -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  kill -KILL "$crashing_pid"
+  if ! wait "$second_installer"; then cat "$work/second-install"; exit 1; fi
   test "$(baseline)" = 106
+  cmp "$work/profiles.json" "$profile_directory/profiles.json"
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  test -z "$(sudo find /Library/SwanBar/updates -mindepth 1 -maxdepth 1 -type d -name 'ota-*' -print)"
   test "$(readlink "$engine_root/current")" = "versions/$alternate_id"
   "$app_bin" --engine-status
   "$app_bin" --helper-self-test
@@ -365,6 +394,9 @@ test_recovery() {
     # The installer owns the shared lock and may still be replacing files.
     # Kill its coordinator without stopping sudo or its job-control monitor.
     case "$(pending_phase)" in replacing|awaitingHealth) ;; *) return 1 ;; esac
+    # An ordinary launch of the production executable during replacement must
+    # exit without opening a status item or touching VPN state.
+    for i in 1 2; do bounded "$source_app/Contents/MacOS/SwanBar"; done
     if bounded sudo -n "$privileged" --ota-install "$work/interruption-request" > "$work/concurrent-refused" 2>&1; then
       echo "A second OTA coordinator entered the pending transaction." >&2
       return 1
