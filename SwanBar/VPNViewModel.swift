@@ -68,6 +68,7 @@ final class VPNViewModel {
 
     var otaInstallationInProgress = false
     private(set) var sessionRecoveryMessage: String?
+    private(set) var credentialAccessMessage: String?
     private(set) var reconcilingSession = true
 
     var canConnect: Bool {
@@ -140,7 +141,7 @@ final class VPNViewModel {
     /// Switching the active profile mid-connection would be confusing (which one is live?),
     /// so this only takes effect while disconnected.
     func selectProfile(_ id: String) {
-        guard state == .disconnected, profiles.contains(where: { $0.id == id }) else { return }
+        guard state == .disconnected, !reconcilingSession, !otaInstallationInProgress, profiles.contains(where: { $0.id == id }) else { return }
         activeProfileID = id
         persistProfiles()
     }
@@ -357,6 +358,7 @@ final class VPNViewModel {
     private func connect() {
         guard canConnect else { return }
         lastErrorMessage = nil
+        credentialAccessMessage = nil
         connectionDetails = nil
         connectSteps = []
         state = .connecting

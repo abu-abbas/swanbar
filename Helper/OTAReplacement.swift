@@ -278,11 +278,13 @@ enum OTAReplacement {
             if let pending, workspace(pending.id) == directory, pending.phase == .committedCleanup {
                 try pruneCommittedEngines(pending)
             }
-            try removeIfPresent(URL(fileURLWithPath: plist))
             try removeIfPresent(directory)
             if let pending, workspace(pending.id) == directory {
                 try state.completeCleanup(pending)
             }
+            // The user-facing process uses this root-owned marker as a barrier.
+            // Keep it until the journal no longer blocks normal helper operations.
+            try removeIfPresent(URL(fileURLWithPath: plist))
         })
     }
 

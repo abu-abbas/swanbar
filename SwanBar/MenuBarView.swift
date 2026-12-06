@@ -20,6 +20,9 @@ struct MenuBarView: View {
                     viewModel.showEngineInstallError()
                 }
             }
+            if let credentialProblem = viewModel.credentialAccessMessage {
+                Text(credentialProblem).font(.caption).textSelection(.enabled)
+            }
             if let recovery = viewModel.sessionRecoveryMessage {
                 Text(recovery).font(.caption).textSelection(.enabled)
                 Button("Retry Session Recovery") { viewModel.adoptExistingTunnel() }

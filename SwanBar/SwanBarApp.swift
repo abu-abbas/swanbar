@@ -60,6 +60,9 @@ struct SwanBarApp: App {
             let deadline = ContinuousClock.now.advanced(by: .seconds(90))
             while ContinuousClock.now < deadline {
                 if predecessors.allSatisfy(\.isTerminated), try AppLifecycle.shared.claimUI() {
+                    if id != nil, EngineSetup.state() != .ready {
+                        throw CocoaError(.fileReadNoPermission)
+                    }
                     completedUpdate = id != nil
                     viewModel = VPNViewModel()
                     return

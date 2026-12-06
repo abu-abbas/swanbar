@@ -218,6 +218,17 @@ sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 
 test_startup() {
   printf '%s\n' 'import Darwin' 'exit(1)' > "$work/fail.swift"
+  # Detect inconsistency using the actual installed application and root-owned
+  # identity record, then restore the fixture before any installation request.
+  trusted="/Library/SwanBar/config/trusted-client"
+  sudo cp -p "$trusted" "$work/trusted-original"
+  printf '%040d\n' 0 | sudo tee "$trusted" >/dev/null
+  mismatch_result=0
+  "$app_bin" --engine-status > "$work/trusted-mismatch" 2>&1 || mismatch_result=$?
+  sudo cp -p "$work/trusted-original" "$trusted"
+  test "$mismatch_result" = 1
+  grep -F "helper was set up for another build" "$work/trusted-mismatch"
+
   # The helper can be registered in launchd without answering XPC. A signed
   # candidate with that behavior must never be considered healthy.
   mkdir "$work/bad-helper"
@@ -264,6 +275,18 @@ test_startup() {
   assert_restored_engine
   sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
   "$app_bin" --helper-self-test
+  # An independent second verified update must come up with matching engine
+  # and helper without running standalone setup.
+  mkdir "$work/second"
+  stage_app "$work/second/SwanBar.app" 1.0.6 106 alternate
+  release "$work/second/SwanBar.app" 1.0.6 106 "$work/second-request"
+  attempt "$work/second-request"
+  test "$(baseline)" = 106
+  test "$(readlink "$engine_root/current")" = "versions/$alternate_id"
+  "$app_bin" --engine-status
+  "$app_bin" --helper-self-test
+  stop_fixture_app
+
 }
 
 test_recovery() {
