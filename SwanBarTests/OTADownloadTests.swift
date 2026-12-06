@@ -50,11 +50,12 @@ final class OTADownloadTests: XCTestCase {
         }
         try await waitForFile(portFile)
         let port = try XCTUnwrap(Int(String(contentsOf: portFile, encoding: .utf8)))
-        func fetch(_ path: String, budget: Double = 10, idle: Double = 2, trusted: Bool = true) async throws -> FileHandle {
+        func fetch(_ path: String, budget: Double = 10, idle: Double = 2, trusted: Bool = true,
+                   progress: @Sendable @escaping (OTADownload.Progress) -> Void = { _ in }) async throws -> FileHandle {
             let url = try XCTUnwrap(URL(string: "https://127.0.0.1:\(port)\(path)"))
             return try await OTADownload.artifact(release, from: url, allows: {
                 $0.scheme == "https" && $0.host == "127.0.0.1" && $0.port == port && $0.path != "/prohibited"
-            }, root: staging, budget: budget, idleTimeout: idle, trustAnchor: trusted ? anchor : nil)
+            }, root: staging, budget: budget, idleTimeout: idle, trustAnchor: trusted ? anchor : nil, progress: progress)
         }
         for route in ["/update.zip", "/chunked", "/redirect", "/retry"] {
             let snapshot = try await fetch(route)
@@ -102,13 +103,16 @@ final class OTADownloadTests: XCTestCase {
             XCTAssertEqual(failure.status, 503)
         }
 
-        for (route, marker) in [("/slow", "slow-seen"), ("/unavailable", "retry-seen")] {
-            let signal = root.appendingPathComponent(marker)
-            try? FileManager.default.removeItem(at: signal)
-            let worker = Task { try await fetch(route, budget: 20, idle: 5) }
+        for route in ["/stall", "/unavailable"] {
+            let (events, continuation) = AsyncStream.makeStream(of: OTADownload.Progress.self)
+            let worker = Task {
+                defer { continuation.finish() }
+                return try await fetch(route, budget: 8, idle: 4) { continuation.yield($0) }
+            }
             defer { worker.cancel() }
-            try await waitForFile(signal, requireContents: false)
-            if route == "/unavailable" { try await Task.sleep(for: .milliseconds(200)) }
+            for await event in events where (route == "/stall" ? event.received > 0 : event.retrying) {
+                break
+            }
             worker.cancel()
             do {
                 _ = try await worker.value
