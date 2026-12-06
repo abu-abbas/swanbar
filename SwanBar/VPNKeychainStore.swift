@@ -16,6 +16,12 @@ enum VPNKeychainError: Error, CustomStringConvertible {
     case inaccessible
     case invalidData
 
+    /// Only credential-read errors belong in the dedicated connection message.
+    /// A missing item returns nil and is handled separately by the controller.
+    static func connectionMessage(for error: Error) -> String? {
+        (error as? VPNKeychainError)?.description
+    }
+
     var description: String {
         switch self {
         case .unexpectedStatus(let code): return "Keychain operation failed (status \(code))."

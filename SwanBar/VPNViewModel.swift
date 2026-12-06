@@ -143,6 +143,7 @@ final class VPNViewModel {
     func selectProfile(_ id: String) {
         guard state == .disconnected, !reconcilingSession, !otaInstallationInProgress, profiles.contains(where: { $0.id == id }) else { return }
         activeProfileID = id
+        credentialAccessMessage = nil
         persistProfiles()
     }
 
@@ -399,7 +400,8 @@ final class VPNViewModel {
                 }
                 connectionDetails = details
             } catch {
-                lastErrorMessage = "\(error)"
+                credentialAccessMessage = VPNKeychainError.connectionMessage(for: error)
+                lastErrorMessage = credentialAccessMessage == nil ? String(describing: error) : "Keychain access failed"
                 state = .disconnected
             }
         }

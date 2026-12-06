@@ -37,6 +37,15 @@ final class AppLifecycleTests: XCTestCase {
         }
     }
 
+    func testConnectionRoutesKeychainFailuresToActionableMessage() {
+        let denied = VPNKeychainError.connectionMessage(for: VPNKeychainError.inaccessible)
+        XCTAssertEqual(denied, VPNKeychainError.inaccessible.description)
+        XCTAssertTrue(denied?.contains("Unlock the login Keychain") == true)
+        XCTAssertNil(VPNKeychainError.connectionMessage(for: CocoaError(.fileReadNoSuchFile)))
+        XCTAssertEqual(VPNKeychainError.connectionMessage(for: VPNKeychainError.invalidData),
+                       VPNKeychainError.invalidData.description)
+    }
+
     func testKeychainMissingIsDistinctFromDeniedOrInvalid() throws {
         XCTAssertNil(try VPNKeychainStore.decodeRead(status: errSecItemNotFound, data: nil))
         for status in [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled] {

@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 source_app="$(cd "${1:?pass the bundled app}" && pwd)"
-scenario="${2:?pass startup or recovery}"
-case "$scenario" in startup|recovery) ;; *) exit 2 ;; esac
+scenario="${2:?pass startup, recovery or legacy}"
+case "$scenario" in startup|recovery|legacy) ;; *) exit 2 ;; esac
 alternate="$(cd "${3:?pass the alternate engine}" && pwd)"
 original_id="$(cat "$source_app/Contents/Resources/Install/engine-id")"
 alternate_id="$(cat "$alternate/engine-id")"
@@ -97,6 +97,61 @@ stop_fixture_app() {
   echo "The fixture SwanBar process did not stop." >&2
   return 1
 }
+
+if [ "$scenario" = legacy ]; then
+  legacy="$PWD/build/legacy-source"
+  test "$(git -C "$legacy" rev-parse HEAD)" = cc69afabe3e8e66dbe7c2c6962a2a714f4ea46b8
+  python3 ci/build-legacy-ota-fixture.py "$legacy" "$pin"
+  bash "$legacy/tools/build-app.sh" "$alternate" "$work/old" MARKETING_VERSION=1.2.2 CURRENT_PROJECT_VERSION=100
+  stage_app "$work/new/SwanBar.app" 1.2.3 101
+  legacy_app="$work/old/SwanBar.app"
+  new_app="$work/new/SwanBar.app"
+  legacy_binary_hash="$(shasum -a 256 "$legacy_app/Contents/MacOS/SwanBar" | cut -d ' ' -f 1)"
+  new_binary_hash="$(shasum -a 256 "$new_app/Contents/MacOS/SwanBar" | cut -d ' ' -f 1)"
+  test "$legacy_binary_hash" != "$new_binary_hash"
+  sudo /bin/bash "$legacy_app/Contents/Resources/Install/install.sh" "$legacy_app"
+  test "$(baseline)" = 100
+  cmp "$legacy_app/Contents/MacOS/SwanBar" "$app_bin"
+  cmp "$legacy_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  release "$new_app" 1.2.3 101 "$work/request"
+
+  # The app drives the legacy installer and terminates itself after its call
+  # returns. No CI signal stands in for the old Settings termination path.
+  open -n -a "$installed" --args "--ota-ci-request=$work/request"
+  for i in {1..240}; do
+    if [ -s "$work/request/legacy-result" ]; then break; fi
+    sleep 0.5
+  done
+  if ! grep -Fx committed "$work/request/legacy-result"; then
+    if [ -f "$work/request/legacy-result" ]; then cat "$work/request/legacy-result"; fi
+    sudo /usr/bin/log show --last 3m --style compact \
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+    exit 1
+  fi
+  for i in {1..60}; do
+    running="$(pgrep -x SwanBar || true)"
+    if [[ "$running" =~ ^[0-9]+$ ]]; then break; fi
+    sleep 0.25
+  done
+  [[ "$running" =~ ^[0-9]+$ ]]
+  open -n -a "$installed"
+  for i in {1..60}; do
+    if [ "$(pgrep -x SwanBar || true)" = "$running" ]; then break; fi
+    sleep 0.25
+  done
+  test "$(pgrep -x SwanBar)" = "$running"
+  test "$(baseline)" = 101
+  cmp "$new_app/Contents/MacOS/SwanBar" "$app_bin"
+  cmp "$new_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  test "$(readlink "$engine_root/current")" = "versions/$original_id"
+  codesign --verify --deep --strict "$installed"
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  "$app_bin" --engine-status
+  "$app_bin" --helper-self-test
+  stop_fixture_app
+  echo "The v1.2.2 source fixture installed v1.2.3, exited through its app path, and left one successor."
+  exit 0
+fi
 
 # Use a distinct, valid icon representation for the predecessor and the failed
 # candidates so restoration cannot pass merely because fixture assets matched.
