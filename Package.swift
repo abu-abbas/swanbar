@@ -40,6 +40,7 @@ let package = Package(
                 "OTAWatchdogCleanup.swift",
                 "OTAPrivilegedStaging.swift",
                 "OTAPostRollbackRecovery.swift",
+                "OTAInstallOutcome.swift",
             ]
         ),
         .target(

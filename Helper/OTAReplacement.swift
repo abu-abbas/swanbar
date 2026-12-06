@@ -53,9 +53,17 @@ enum OTAReplacement {
                     let replacing = try state.beginReplacement(transaction)
                     EngineManager.releaseInstallationLock(lease)
                     held = false
+                    report(OTAInstallOutcome.replacingMarker)
                     try installer(replacing, recovering: false, app: app)
                     let awaiting = try state.awaitHealth(replacing)
-                    try launch(user: user, transaction: awaiting.id)
+                    do {
+                        try launch(user: user, transaction: awaiting.id)
+                    } catch {
+                        // A refused launch (for example by Gatekeeper) still
+                        // leaves the same window for the user to open the
+                        // candidate from Applications. Do not roll back early.
+                        report("SwanBar OTA: the updated app could not be launched: \(error)")
+                    }
 
                     for _ in 0..<120 {
                         if let current = try state.pending(), current.id == transaction.id, current.phase == .healthy {
@@ -76,6 +84,7 @@ enum OTAReplacement {
                             // The authenticated startup may have won the race
                             // with a timeout. Report the durable outcome.
                             if try recover() { return }
+                            report(OTAInstallOutcome.restoredMarker)
                         } else {
                             try finish(directory)
                         }
@@ -85,6 +94,11 @@ enum OTAReplacement {
                 }
             }
         }
+    }
+
+    /// Progress for the app, which reads the coordinator's output.
+    private static func report(_ line: String) {
+        FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 
     static func watchdog(id: UUID) throws {

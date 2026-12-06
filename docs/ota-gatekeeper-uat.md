@@ -22,11 +22,15 @@ Established from the code:
 
 Not established:
 
-- Which of these left XPC broken after rollback: a cached connection or
-  stale state from the window, the running process no longer validating
-  after its bundle was replaced by a copy, or the helper endpoint being
-  replaced twice. Recovery handles all three and logs, under the
-  `OTARecovery` category, which branch succeeded.
+- Which of these left XPC broken after rollback on the physical Mac: a
+  cached connection or stale state from the window, the running process
+  no longer validating after its bundle was replaced by a copy, or the
+  helper endpoint being replaced twice. In CI a real process that kept
+  running from its replaced bundle reconnected on the first fresh
+  connection after rollback (`recovered(attempt: 1)`), which points at
+  the cached connection and argues against the second cause, but CI does
+  not reproduce the physical Mac. Recovery handles all three and logs,
+  under the `OTARecovery` category, which branch succeeded.
 - Why CI stayed green while the physical Mac blocked. Hosted runners
   apparently do not block on assessment; this has not been verified.
 
@@ -40,12 +44,18 @@ Not established:
    the same way. The coordinator refuses a staged OTA app that still
    carries quarantine, and `install.sh` refuses an OTA payload with
    quarantine on any file. Manual DMG installs keep quarantine.
-2. **Confirmation without the launch argument.** If a coordinated launch
-   is still blocked, opening SwanBar from Applications during the window
-   confirms the pending transaction. The helper accepts it only from the
-   installed candidate CDHash (the existing listener requirement) and
-   from the user recorded as authorizing the update. Transactions begun
-   by v1.2.3 or earlier coordinators have no such record and are refused.
+2. **Confirmation without the launch argument (best effort).** If the
+   coordinated launch is refused or exits, the coordinator no longer rolls
+   back at once; it keeps the same 60 second window. Opening SwanBar from
+   Applications during that window can confirm the pending transaction,
+   whether macOS starts the new bundle or reopens the running predecessor,
+   which then starts the installed build. The helper accepts confirmation
+   only from the installed candidate CDHash (the existing listener
+   requirement) and from the user recorded as authorizing the update.
+   Transactions begun by v1.2.3 or earlier coordinators have no such
+   record and are refused. This does not extend the window and is not a
+   durable approval state: if approval comes later, the update rolls back
+   and must be retried. It is a fallback, not a promise.
 3. **Post-rollback recovery.** After a failed update the predecessor
    drops its connection, waits for the recovery job to finish, checks
    that Applications, the helper, the engine and `trusted-client` match
@@ -56,6 +66,22 @@ Not established:
    Applications through the existing duplicate-safe handover. On an
    identity mismatch it asks for the official DMG.
 
+4. **Honest failure reporting.** The coordinator marks when it starts
+   replacing the app and when it restored the previous version. The app
+   says nothing changed only when replacement never began (cancelled or
+   denied authorization, preflight, verification). It starts post-rollback
+   recovery only when replacement began, and says the previous version is
+   back only after recovery has verified identity and helper health.
+5. **Owner test path.** Settings → Software Update → Install From Files…
+   takes `manifest.json`, `manifest.sig` and the OTA archive from a
+   folder, for example the assets of an unpublished draft release. They
+   pass the same production key, build floor, size and SHA-256 checks as
+   a published update, then the same privileged installer. There is no
+   trust override.
+
+Removing synthetic quarantine is a trust-policy change for authenticated
+OTA artifacts only. It is not equivalent to notarization, and macOS may
+still assess a build in situations this project does not control.
 Gatekeeper is not disabled, its approval is not bypassed for anything
 the user downloads, and no paid Developer ID is required.
 
@@ -76,12 +102,24 @@ the user downloads, and no paid Developer ID is required.
   predecessor process that connected before a failed update reconnects
   after rollback without a restart (`--post-update-recovery`); plus the
   existing failure and rollback cases.
+- `startup` also asserts the replacement and restore markers on failed
+  installs, and that preflight and verification failures never report a
+  replacement.
 - `gatekeeper`: a blocked coordinated launch is simulated by holding the
   successor's handover lease, so the app started with the transaction
-  argument exits without confirming. A build launched outside
-  Applications does not confirm. Opening SwanBar from Applications with
-  no arguments confirms; the update commits with one GUI instance, user
-  data intact and no quarantine.
+  argument exits without confirming. The real predecessor GUI runs
+  throughout. Late approval (blocked for the whole window) rolls back and
+  a later open installs nothing. Within the window, a build launched
+  outside Applications does not confirm; opening SwanBar from
+  Applications confirms, and the update commits with one GUI instance,
+  user data intact and no quarantine.
+- Unit tests: outcome classification (cancelled, preflight, restored,
+  unknown, pending recovery) and the local-file verifier (wrong key,
+  rollback, tampered archive, symlink, missing files).
+
+Not covered by CI: a launch that `launchctl asuser` itself refuses.
+That path now only logs and keeps waiting; it is covered by code review
+and the physical procedure.
 - `recovery` and `legacy`: unchanged, including reboot and coordinator
   crash recovery and the v1.2.2 coordinator transition.
 
@@ -90,24 +128,40 @@ by the physical procedure below.
 
 ## Physical Mac procedure (owner)
 
-Use an unpublished candidate built by the release workflow. Do not
-change published releases or tags.
+Do not change published releases or tags. Do not claim OTA fixed until
+steps 2 to 4 pass on a physical Mac.
 
-1. Install v1.2.4 from its DMG over v1.2.3. Open Anyway is expected once.
-   Confirm the VPN connects without re-entering credentials.
-2. Install a v1.2.5 candidate through Settings → Software Update.
+Prepare the candidates with the release workflow, which leaves an
+unpublished draft. Download its signed OTA assets into a folder:
+
+```sh
+gh release download <draft tag> --repo abu-abbas/swanbar \
+  --pattern manifest.json --pattern manifest.sig --pattern 'SwanBar-*-ota.zip' --dir ~/swanbar-candidate
+```
+
+1. Install v1.2.4 from its DMG over v1.2.3. This step is manual by design:
+   the v1.2.3 coordinator would still quarantine the update. Open Anyway
+   is expected once. Confirm the VPN connects without re-entering
+   credentials.
+2. From v1.2.4, Settings → Software Update → Install From Files…, choose
+   the folder of a newer candidate, then Install and Relaunch.
    - [ ] No Open Anyway prompt.
    - [ ] `xattr -l /Applications/SwanBar.app` shows no
      `com.apple.quarantine`.
    - [ ] One SwanBar in the menu bar; the VPN reconnects; profiles and
      credentials are intact.
-3. Failure path with a candidate whose startup is made to fail (for
-   example, deny the helper prompt or stop the app during the window).
+3. Cancel the administrator prompt for a candidate.
+   - [ ] Settings says the update was cancelled; no reconnect message,
+     Connect stays available.
+4. Failure path, when a candidate fails to start (CI forces this with
+   broken candidates; a production-signed one cannot be made to fail on
+   purpose, so record it whenever it happens):
    - [ ] The previous version is restored.
    - [ ] The menu shows the reconnect message, then clears it without
      quitting SwanBar, and Connect works.
    - [ ] Record the `OTARecovery` log line:
      `log show --last 10m --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTARecovery"'`
-4. With Gatekeeper on, if macOS still blocks an OTA launch: approve with
-   Open Anyway, then open SwanBar from Applications within a minute.
-   - [ ] The update completes instead of rolling back.
+5. Optional, with Gatekeeper on: if macOS blocks an OTA launch, approve
+   with Open Anyway and open SwanBar from Applications within the window.
+   Record whether the update completes or rolls back. Either outcome is
+   acceptable as long as one SwanBar remains and Connect works.

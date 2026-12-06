@@ -16,6 +16,8 @@ installed=/Applications/SwanBar.app
 privileged="/Library/PrivilegedHelperTools/$label.helper"
 app_bin="$installed/Contents/MacOS/SwanBar"
 journal=/Library/SwanBar/updates/ota-journal.plist
+replacing_marker="SwanBar OTA transaction: replacing application"
+restored_marker="SwanBar OTA outcome: previous version restored"
 bounded() {
   python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
 }
@@ -220,6 +222,7 @@ for i in {1..20}; do
 done
 if attempt "$work/request" > "$work/active" 2>&1; then exit 1; fi
 grep -F "Disconnect the VPN" "$work/active"
+if grep -F "$replacing_marker" "$work/active"; then exit 1; fi
 sudo launchctl kill SIGTERM "system/$label.charon"
 for i in {1..40}; do
   if ! sudo launchctl print "system/$label.charon" | grep -q 'pid ='; then break; fi
@@ -230,6 +233,8 @@ cp -p "$work/request/archive" "$work/original"
 printf x >> "$work/request/archive"
 if attempt "$work/request" > "$work/tampered" 2>&1; then exit 1; fi
 grep -F "artifactSizeMismatch" "$work/tampered"
+# The app reports "nothing changed" only when replacement never began.
+if grep -F "$replacing_marker" "$work/tampered"; then exit 1; fi
 test "$(baseline)" = 100
 mv "$work/original" "$work/request/archive"
 
@@ -401,6 +406,8 @@ test_startup() {
   release "$work/bad-engine/SwanBar.app" 1.0.3 103 "$work/engine-request"
   if attempt "$work/engine-request" > "$work/failed-engine" 2>&1; then exit 1; fi
   grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engine"
+  grep -F "$replacing_marker" "$work/failed-engine"
+  grep -F "$restored_marker" "$work/failed-engine"
   test "$(baseline)" = 101
   assert_restored_engine
   "$app_bin" --helper-self-test
@@ -429,6 +436,7 @@ test_startup() {
   if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
   cat "$work/failed-startup"
   grep -E "launchctl asuser failed|did not confirm successful startup" "$work/failed-startup"
+  grep -F "$restored_marker" "$work/failed-startup"
   exec 7>&-
   recovery_result=0
   wait "$recovery_check" || recovery_result=$?
@@ -662,26 +670,71 @@ test_recovery() {
 # Simulated Gatekeeper: macOS refusing the coordinated launch is modelled by
 # holding the successor's handover lease, so the app started with the
 # transaction argument exits without confirming, as a blocked launch would.
+# The real predecessor GUI stays alive throughout, as in production.
 # Physical Gatekeeper assessment is covered by docs/ota-gatekeeper-uat.md.
 test_gatekeeper() {
   pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
-  mkdir "$work/gatekeeper"
-  stage_app "$work/gatekeeper/SwanBar.app" 1.0.7 107
-  release "$work/gatekeeper/SwanBar.app" 1.0.7 107 "$work/gatekeeper-request"
   lease_dir="$(getconf DARWIN_USER_TEMP_DIR)"
-  python3 -c '
+  hold_handover_lease() {
+    rm -f "$work/lease-held"
+    python3 -c '
 import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 open(sys.argv[2], "w").write("held\n")
 time.sleep(600)
 ' "${lease_dir%/}/io.github.abu-abbas.SwanBar.handover.lock" "$work/lease-held" &
-  lease_holder_pid=$!
-  for i in {1..40}; do
-    if [ -s "$work/lease-held" ]; then break; fi
+    lease_holder_pid=$!
+    for i in {1..40}; do
+      if [ -s "$work/lease-held" ]; then return; fi
+      sleep 0.25
+    done
+    return 1
+  }
+  release_handover_lease() {
+    kill "$lease_holder_pid"
+    wait "$lease_holder_pid" 2>/dev/null || true
+    lease_holder_pid=
+  }
+  open -a "$installed"
+  for i in {1..60}; do
+    predecessor_pid="$(pgrep -x SwanBar || true)"
+    if [[ "$predecessor_pid" =~ ^[0-9]+$ ]] &&
+       lsof -a -p "$predecessor_pid" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null; then break; fi
     sleep 0.25
   done
-  test -s "$work/lease-held"
+  [[ "$predecessor_pid" =~ ^[0-9]+$ ]]
+
+  # Late approval: the launch stays blocked for the whole window. The update
+  # rolls back, and opening SwanBar afterwards must not install anything.
+  mkdir "$work/late"
+  stage_app "$work/late/SwanBar.app" 1.0.7 107
+  release "$work/late/SwanBar.app" 1.0.7 107 "$work/late-request"
+  hold_handover_lease
+  if attempt "$work/late-request" > "$work/late-install" 2>&1; then
+    echo "The update committed without startup confirmation." >&2
+    exit 1
+  fi
+  cat "$work/late-install"
+  grep -F "did not confirm successful startup" "$work/late-install"
+  grep -F "$replacing_marker" "$work/late-install"
+  grep -F "$restored_marker" "$work/late-install"
+  release_handover_lease
+  open -a "$installed"
+  sleep 2
+  await_only_app "$predecessor_pid"
+  test "$(baseline)" = 101
+  test -z "$(pending_phase)"
+  assert_restored_engine
+  assert_no_quarantine
+  echo "A launch approved after the window left the restored version and its process in place."
+
+  # Blocked coordinated launch inside the window, then the user opens
+  # SwanBar from Applications while the predecessor is still running.
+  mkdir "$work/gatekeeper"
+  stage_app "$work/gatekeeper/SwanBar.app" 1.0.8 108
+  release "$work/gatekeeper/SwanBar.app" 1.0.8 108 "$work/gatekeeper-request"
+  hold_handover_lease
   attempt "$work/gatekeeper-request" > "$work/gatekeeper-install" 2>&1 &
   gatekeeper_installer=$!
   for i in {1..150}; do
@@ -691,20 +744,19 @@ time.sleep(600)
   done
   if [ "$(pending_phase)" != awaitingHealth ]; then cat "$work/gatekeeper-install"; exit 1; fi
   assert_no_quarantine
-  # The coordinated launch could not take its turn and left no process.
+  # The coordinated launch could not take its turn; only the predecessor runs.
   for i in {1..60}; do
-    if ! pgrep -x SwanBar >/dev/null; then break; fi
+    if [ "$(pgrep -x SwanBar || true)" = "$predecessor_pid" ]; then break; fi
     sleep 0.25
   done
-  ! pgrep -x SwanBar >/dev/null
+  test "$(pgrep -x SwanBar)" = "$predecessor_pid"
   test "$(pending_phase)" = awaitingHealth
   # A launch of another build outside Applications must not confirm.
   bounded "$work/old/SwanBar.app/Contents/MacOS/SwanBar" || true
   test "$(pending_phase)" = awaitingHealth
-  kill "$lease_holder_pid"
-  wait "$lease_holder_pid" 2>/dev/null || true
-  lease_holder_pid=
-  # The user opens the approved app from Applications with no arguments.
+  release_handover_lease
+  # LaunchServices may start the new bundle or reopen the running
+  # predecessor, which then starts the installed build. Either must confirm.
   open -a "$installed"
   if ! wait "$gatekeeper_installer"; then
     cat "$work/gatekeeper-install"
@@ -712,26 +764,30 @@ time.sleep(600)
       --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
     exit 1
   fi
-  test "$(baseline)" = 107
+  test "$(baseline)" = 108
   test -z "$(pending_phase)"
   test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
-  cmp "$work/gatekeeper/SwanBar.app/Contents/MacOS/SwanBar" "$app_bin"
-  assert_no_quarantine
-  assert_user_data
-  for i in {1..60}; do
+  # In production the predecessor terminates when its install call returns.
+  kill -0 "$predecessor_pid"
+  kill -TERM "$predecessor_pid"
+  for i in {1..80}; do
     confirmed_pid="$(pgrep -x SwanBar || true)"
-    if [[ "$confirmed_pid" =~ ^[0-9]+$ ]] &&
+    if [[ "$confirmed_pid" =~ ^[0-9]+$ ]] && [ "$confirmed_pid" != "$predecessor_pid" ] &&
        lsof -a -p "$confirmed_pid" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null; then break; fi
     sleep 0.25
   done
   [[ "$confirmed_pid" =~ ^[0-9]+$ ]]
+  test "$confirmed_pid" != "$predecessor_pid"
   open -n -a "$installed"
   sleep 1
   await_only_app "$confirmed_pid"
+  cmp "$work/gatekeeper/SwanBar.app/Contents/MacOS/SwanBar" "$app_bin"
+  assert_no_quarantine
+  assert_user_data
   "$app_bin" --engine-status
   "$app_bin" --helper-self-test
   stop_fixture_app
-  echo "A blocked coordinated launch was confirmed by opening SwanBar from Applications without arguments."
+  echo "A blocked coordinated launch was confirmed by opening SwanBar from Applications with the predecessor running."
 }
 
 case "$scenario" in

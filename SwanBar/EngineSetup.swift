@@ -31,6 +31,10 @@ nonisolated enum EngineSetup {
         case homebrewService(String)
         case rollbackFailed(String)
         case failed(String)
+        /// A software update failed before the application was replaced.
+        case updateNotStarted(String)
+        /// The coordinator reported restoring the previous version.
+        case updateRestored(String)
 
         var description: String {
             switch self {
@@ -45,6 +49,10 @@ nonisolated enum EngineSetup {
                 return "Setup failed and SwanBar couldn’t fully restore the previous installation. Recovery backups were kept."
             case .failed:
                 return "SwanBar couldn’t set up the VPN engine."
+            case .updateNotStarted:
+                return "The update was not installed. Nothing was changed."
+            case .updateRestored:
+                return "The update failed and the installer restored the previous version."
             }
         }
 
@@ -53,7 +61,8 @@ nonisolated enum EngineSetup {
             case .cancelled:
                 return nil
             case .engineRunning(let output), .homebrewService(let output),
-                 .rollbackFailed(let output), .failed(let output):
+                 .rollbackFailed(let output), .failed(let output),
+                 .updateNotStarted(let output), .updateRestored(let output):
                 return output
             }
         }
@@ -142,7 +151,7 @@ nonisolated enum EngineSetup {
 
     static func installUpdate(_ candidate: OTADownload.Candidate, snapshot: FileHandle) throws {
         guard state() == .ready, runningEngines().isEmpty else {
-            throw InstallError.failed("Disconnect the VPN and finish engine setup before updating.")
+            throw InstallError.updateNotStarted("Disconnect the VPN and finish engine setup before updating.")
         }
         let request = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: request, withIntermediateDirectories: false,
@@ -151,12 +160,12 @@ nonisolated enum EngineSetup {
         for (name, data) in [("manifest", candidate.manifest), ("signature", candidate.signature)] {
             let path = request.appendingPathComponent(name).path
             guard FileManager.default.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-                throw InstallError.failed("Could not stage the update metadata.")
+                throw InstallError.updateNotStarted("Could not stage the update metadata.")
             }
         }
         let path = request.appendingPathComponent("archive").path
         guard FileManager.default.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw InstallError.failed("Could not stage the update archive.")
+            throw InstallError.updateNotStarted("Could not stage the update archive.")
         }
         let output = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
         defer { try? output.close() }
@@ -168,12 +177,22 @@ nonisolated enum EngineSetup {
         let command = "\(PrivilegedPaths.helperExecutable) --ota-install \(quotedPath) 2>&1"
         let script = "do shell script \"\(appleScriptEscape(command))\" with administrator privileges "
             + "with prompt \"SwanBar needs permission to install the verified software update.\""
-        let result = try ProcessRunner.run("/usr/bin/osascript", ["-e", script], timeout: 900)
+        let result: ProcessResult
+        do {
+            result = try ProcessRunner.run("/usr/bin/osascript", ["-e", script], timeout: 900)
+        } catch {
+            // The coordinator may have run; only verification can tell.
+            throw InstallError.failed(String(describing: error))
+        }
         guard result.exitCode == 0 else {
-            if result.combinedOutput.contains("Recovery remains pending:") {
-                throw InstallError.rollbackFailed(result.combinedOutput)
+            let output = result.combinedOutput
+            switch OTAInstallOutcome.classify(output) {
+            case .notStarted(cancelled: true): throw InstallError.cancelled
+            case .notStarted: throw InstallError.updateNotStarted(output)
+            case .restored: throw InstallError.updateRestored(output)
+            case .recoveryPending: throw InstallError.rollbackFailed(output)
+            case .unknown: throw InstallError.failed(output)
             }
-            throw InstallError.failed(result.combinedOutput)
         }
     }
 
@@ -183,6 +202,23 @@ nonisolated enum EngineSetup {
     static func postRollbackIdentityProblem() -> String? {
         if case .needsInstall(let reason) = state() { return reason }
         guard let own = ownCDHash() else { return "SwanBar couldn’t read its own code signature." }
+        guard let installed = installedAppCDHash() else {
+            return "SwanBar couldn’t read the signature of the app in Applications."
+        }
+        guard installed == own else {
+            return "Applications holds a different SwanBar build from the one running."
+        }
+        return nil
+    }
+
+    /// True only when both signatures are readable and differ, as while an
+    /// update has replaced the app this process was started from.
+    static func installedAppIsDifferentBuild() -> Bool {
+        guard let own = ownCDHash(), let installed = installedAppCDHash() else { return false }
+        return own != installed
+    }
+
+    private static func installedAppCDHash() -> String? {
         var code: SecStaticCode?
         var info: CFDictionary?
         guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: PrivilegedPaths.installedApp) as CFURL, [], &code) == errSecSuccess,
@@ -190,12 +226,9 @@ nonisolated enum EngineSetup {
               SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
               let dictionary = info as? [String: Any],
               let unique = dictionary[kSecCodeInfoUnique as String] as? Data else {
-            return "SwanBar couldn’t read the signature of the app in Applications."
+            return nil
         }
-        guard unique.map({ String(format: "%02x", $0) }).joined() == own else {
-            return "Applications holds a different SwanBar build from the one running."
-        }
-        return nil
+        return unique.map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Helpers

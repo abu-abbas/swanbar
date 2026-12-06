@@ -23,6 +23,23 @@ private final class AppLifecycle {
         return lease != nil
     }
 
+    /// While an update waits for startup confirmation, opening SwanBar from
+    /// Applications can reach this running predecessor instead of starting
+    /// the new build. Start the installed build so it can confirm; the
+    /// helper still decides whether it may. Best effort within the window.
+    func handleReopen() {
+        guard viewModel != nil, FileManager.default.fileExists(atPath: Self.recoveryJob),
+              EngineSetup.installedAppIsDifferentBuild() else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: PrivilegedPaths.installedApp),
+                                           configuration: configuration) { _, error in
+            guard let error else { return }
+            Logger(subsystem: PrivilegedPaths.appBundleIdentifier, category: "OTAStartup")
+                .error("Could not open the pending update from Applications: \(String(describing: error), privacy: .private)")
+        }
+    }
+
     private enum Handover {
         /// Launched by the root coordinator with the transaction nonce.
         case transaction(UUID)
@@ -130,8 +147,17 @@ private final class AppLifecycle {
 
 }
 
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        AppLifecycle.shared.handleReopen()
+        return true
+    }
+}
+
 @main
 struct SwanBarApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var lifecycle = AppLifecycle.shared
 
     init() {
