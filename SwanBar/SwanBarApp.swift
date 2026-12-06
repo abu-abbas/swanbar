@@ -31,14 +31,21 @@ struct SwanBarApp: App {
         }
     }
 
+    private var statusImageState: SwanStatusImages.State {
+        switch viewModel.state {
+        case .disconnected: .disconnected
+        case .connecting: .connecting
+        case .connected, .disconnecting: .connected
+        }
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuBarView()
                 .environment(viewModel)
         } label: {
-            SwanMark(muted: viewModel.state == .disconnected, connecting: viewModel.state == .connecting)
-                .frame(width: 25, height: 19)
-                .accessibilityHidden(false)
+            Image(nsImage: SwanStatusImages.image(for: statusImageState))
+                .renderingMode(.original)
                 .accessibilityLabel("SwanBar")
                 .accessibilityValue(viewModel.statusText)
         }

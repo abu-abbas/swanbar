@@ -39,6 +39,12 @@ let package = Package(
                 "OTAPrivilegedStaging.swift",
             ]
         ),
+        .target(
+            name: "SwanBarPresentation",
+            path: "SwanBar",
+            exclude: ["Assets.xcassets"],
+            sources: ["SwanMark.swift", "SwanMarkGeometry.swift", "SwanStatusImages.swift"]
+        ),
         .executableTarget(
             name: "SwanBarHelper",
             dependencies: ["SwanBarCore"],
@@ -49,6 +55,11 @@ let package = Package(
             name: "SwanBarTests",
             dependencies: ["SwanBarCore"],
             path: "SwanBarTests"
+        ),
+        .testTarget(
+            name: "SwanBarPresentationTests",
+            dependencies: ["SwanBarPresentation"],
+            path: "SwanBarPresentationTests"
         ),
     ],
     swiftLanguageModes: [.v5]

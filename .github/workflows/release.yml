@@ -18,6 +18,10 @@ on:
           - patch
           - minor
           - major
+      resume_tag:
+        description: "Recover an orphaned tag on this exact main commit (optional, e.g. v1.2.1)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -37,6 +41,7 @@ jobs:
       commit: ${{ steps.version.outputs.commit }}
       artifact-id: ${{ steps.assets.outputs.artifact-id }}
       inventory: ${{ steps.inventory.outputs.digest }}
+      resume: ${{ steps.version.outputs.resume }}
     steps:
       - name: Check branch
         env:
@@ -83,10 +88,26 @@ jobs:
         id: version
         env:
           BUMP: ${{ inputs.bump }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
           EXPECTED_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           last="$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-          if [ -n "$last" ]; then
+          resume=false
+          if [ -n "$RESUME_TAG" ]; then
+            if [[ ! "$RESUME_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$RESUME_TAG" != "$last" ]] ||
+               [ "$(git rev-parse "refs/tags/$RESUME_TAG")" != "$EXPECTED_COMMIT" ]; then
+              echo "::error::Recovery requires the latest lightweight version tag on this exact main commit."
+              exit 1
+            fi
+            version="${RESUME_TAG#v}"
+            resume=true
+          elif [ -n "$last" ]; then
+            if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$last" |
+              jq -e --arg tag "$last" '.tag_name == $tag and (.draft | not)' >/dev/null; then
+              echo "::error::$last has no matching published release. Finish or reconcile the existing release first."
+              exit 1
+            fi
             IFS=. read -r major minor patch <<< "${last#v}"
             case "$BUMP" in
               major) major=$((major + 1)); minor=0; patch=0 ;;
@@ -101,7 +122,7 @@ jobs:
             version="${major:-1}.${minor:-0}.${patch:-0}"
             echo "No earlier release, starting at v$version"
           fi
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+          if [ "$resume" = false ] && git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             echo "::error::v$version already exists."
             exit 1
           fi
@@ -110,6 +131,7 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           build="$(git rev-list --count HEAD)"
           echo "Build number $build"
+          echo "resume=$resume" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
@@ -206,23 +228,49 @@ jobs:
           COMMIT: ${{ needs.build.outputs.commit }}
           EXPECTED_COMMIT: ${{ github.sha }}
           INVENTORY: ${{ needs.build.outputs.inventory }}
+          RESUME: ${{ needs.build.outputs.resume }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$COMMIT" == "$EXPECTED_COMMIT" ]]
-          printf '%s  release-inventory.sha256\n' "$INVENTORY" | sha256sum --strict -c -
-          sha256sum --strict -c release-inventory.sha256
-          mapfile -t assets < <(cut -c 67- release-inventory.sha256)
+          printf '%s  release-inventory.sha256\n' "$INVENTORY" | shasum -a 256 --strict -c -
+          shasum -a 256 --strict -c release-inventory.sha256
+          assets=()
+          while IFS= read -r asset; do assets+=("$asset"); done < <(cut -c 67- release-inventory.sha256)
           test "${#assets[@]}" -eq 10
           test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 11
-          sha256sum --strict -c "SwanBar-$VERSION.dmg.sha256" "SwanBar-$VERSION-ota.zip.sha256"
+          shasum -a 256 --strict -c "SwanBar-$VERSION.dmg.sha256" "SwanBar-$VERSION-ota.zip.sha256"
           tag="v$VERSION"
           tags="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
           releases="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')"
-          if grep -Fxq "refs/tags/$tag" <<< "$tags" || grep -Fxq "$tag" <<< "$releases"; then
-            echo "::error::$tag already has a tag or release. Existing data was left intact."
+          if grep -Fxq "$tag" <<< "$releases"; then
+            echo "::error::$tag already has a release. Existing data was left intact."
             exit 1
           fi
+          if grep -Fxq "refs/tags/$tag" <<< "$tags"; then
+            test "$RESUME" = true
+          else
+            test "$RESUME" = false
+          fi
+          ota_asset="SwanBar-$VERSION-ota.zip"
+          ota_url="https://github.com/$GH_REPO/releases/download/$tag/$ota_asset"
+          ota_digest="$(shasum -a 256 "$ota_asset" | cut -d ' ' -f 1)"
+          ota_size="$(wc -c < "$ota_asset" | tr -d '[:space:]')"
+          jq -e --arg version "$VERSION" --arg file "$ota_asset" --arg url "$ota_url" \
+            --arg digest "$ota_digest" --argjson size "$ota_size" \
+            '.version == $version and .artifactFilename == $file and .artifactURL == $url and
+             .sha256 == $digest and .artifactSize == $size' manifest.json
+          ref="refs/tags/$tag"
+          if [ "$RESUME" = false ]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="$ref" -f sha="$COMMIT" >/dev/null
+            echo "Created tag $tag at $COMMIT. If interrupted, follow README release recovery before retrying."
+          fi
+          verify_tag() {
+            gh api "repos/$GH_REPO/git/ref/tags/$tag" |
+              jq -e --arg ref "$ref" --arg sha "$COMMIT" \
+                '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null
+          }
+          verify_tag
           pending_title="[UNVERIFIED - DO NOT PUBLISH] SwanBar $tag (run $GITHUB_RUN_ID)"
           created="$(gh api --method POST "repos/$GH_REPO/releases" \
             -f tag_name="$tag" -f target_commitish="$COMMIT" -f name="$pending_title" \
@@ -245,14 +293,16 @@ jobs:
                 --data-binary "@$asset" "$upload_base?name=$asset" >/dev/null
           done
           release="$(gh api "repos/$GH_REPO/releases/$release_id")"
-          jq -e --arg sha "$COMMIT" --arg title "$pending_title" \
-            '.draft and .target_commitish == $sha and .name == $title' <<< "$release"
+          jq -e --arg sha "$COMMIT" --arg title "$pending_title" --arg tag "$tag" \
+            '.draft and .target_commitish == $sha and .name == $title and .tag_name == $tag' <<< "$release"
           expected_assets="$(awk '{print $2 "\tsha256:" $1}' release-inventory.sha256 | LC_ALL=C sort)"
           uploaded_assets="$(jq -r '.assets[] | select(.state == "uploaded") | [.name,.digest] | @tsv' <<< "$release" | LC_ALL=C sort)"
           if [[ "$uploaded_assets" != "$expected_assets" ]]; then
             echo "::error::The uploaded asset inventory differs from the verified build."
             false
           fi
-          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -f name="SwanBar $tag" \
-            --jq '.draft' | grep -Fx true
+          verify_tag
+          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -f name="SwanBar $tag" |
+            jq -e --arg tag "$tag" --arg sha "$COMMIT" --arg title "SwanBar $tag" \
+              '.draft and .tag_name == $tag and .target_commitish == $sha and .name == $title'
           trap - ERR

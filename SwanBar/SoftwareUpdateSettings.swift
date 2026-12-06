@@ -12,7 +12,7 @@ struct SoftwareUpdateSettings: View {
         return candidate
     }
     @State private var snapshot: FileHandle?
-    @State private var progress: Double?
+    @State private var progress: OTADownload.Progress?
     @State private var status: String?
     @State private var details: String?
 
@@ -37,8 +37,17 @@ struct SoftwareUpdateSettings: View {
                 }
             }
             if let progress {
-                ProgressView(value: progress)
-                    .accessibilityLabel("Update download progress")
+                if progress.verifying {
+                    ProgressView().accessibilityLabel("Verifying update")
+                } else {
+                    let fraction = Double(progress.received) / Double(progress.total)
+                    ProgressView(value: fraction)
+                        .accessibilityLabel("Update download progress")
+                    LabeledContent("\(formattedBytes(progress.received)) of \(formattedBytes(progress.total)) · \(formattedBytes(UInt64(progress.bytesPerSecond)))/s",
+                                   value: fraction.formatted(.percent.precision(.fractionLength(0))))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
             HStack {
                 Button("Check for Updates") { check() }
@@ -110,14 +119,22 @@ struct SoftwareUpdateSettings: View {
 
     private func download(_ candidate: OTADownload.Candidate) {
         guard task == nil else { return }
-        progress = 0
         run {
             defer { progress = nil }
-            status = "Downloading and verifying update…"
+            status = "Downloading SwanBar \(candidate.release.version)…"
             let file = try await OTADownload.artifact(candidate.release) { value in
-                await MainActor.run { progress = value }
+                Task { @MainActor in
+                    guard task != nil, snapshot == nil else { return }
+                    progress = value
+                    if value.verifying { status = "Verifying update…" }
+                    else if value.retrying { status = "Retrying download…" }
+                    else { status = "Downloading SwanBar \(candidate.release.version)…" }
+                }
             }
-            try Task.checkCancellation()
+            if Task.isCancelled {
+                try? file.close()
+                throw CancellationError()
+            }
             snapshot = file
             status = "Download verified."
         }
@@ -133,8 +150,26 @@ struct SoftwareUpdateSettings: View {
                 Result { try EngineSetup.installUpdate(candidate, snapshot: snapshot) }
             }.value
             try result.get()
+            status = "Relaunching SwanBar…"
             NSApp.terminate(nil)
         }
+    }
+
+    private func formattedBytes(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+    }
+
+    private func safeErrorDetails(_ error: Error) -> String {
+        if let failure = error as? OTADownload.Failure { return failure.description }
+        if let installation = error as? EngineSetup.InstallError {
+            switch installation {
+            case .rollbackFailed: return "Recovery is pending. SwanBar kept recovery files. Contact support before retrying."
+            default: return installation.description
+            }
+        }
+        let raw = error as NSError
+        if raw.domain == NSURLErrorDomain { return "Network error (\(raw.code)). Try checking for updates again." }
+        return "The update could not be completed. Try again or use the official GitHub release."
     }
 
     private func run(_ operation: @escaping @MainActor () async throws -> Void) {
@@ -159,12 +194,27 @@ struct SoftwareUpdateSettings: View {
                 status = "An update file is missing from GitHub Releases."
             } catch OTAReleaseTrust.TrustError.productionKeyUnavailable {
                 status = "This build is not configured for software updates."
+            } catch let failure as OTADownload.Failure where !Task.isCancelled {
+                switch failure.code {
+                case "network--1001", "deadline": status = "The download timed out. Try again."
+                case "network--1009": status = "Network unavailable. Check your internet connection."
+                case "network--1200", "network--1201", "network--1202", "network--1203", "network--1204":
+                    status = "The update server’s TLS connection could not be verified."
+                case "redirect-policy": status = "The update server redirected to a prohibited destination."
+                case "size-mismatch": status = "The download did not match the signed size."
+                case "size-limit": status = "The download exceeded the signed size."
+                case "hash-mismatch": status = "The download failed SHA-256 verification."
+                case "http-response" where failure.status == 404: status = "The signed update asset is missing from GitHub."
+                case "http-response": status = "The update server returned an unexpected HTTP response."
+                default: status = "The update download could not finish."
+                }
+                details = failure.description
             } catch {
                 if Task.isCancelled {
                     status = "Update check or download cancelled."
                 } else {
                     status = "Software Update could not finish."
-                    details = (error as? EngineSetup.InstallError)?.details ?? String(describing: error)
+                    details = safeErrorDetails(error)
                 }
             }
         }
