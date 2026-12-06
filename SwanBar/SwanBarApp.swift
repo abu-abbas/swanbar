@@ -44,6 +44,11 @@ struct SwanBarApp: App {
         }
         .menuBarExtraStyle(.window)
 
+        Window("VPN Diagnostics", id: "diagnostics") {
+            VPNDiagnosticsView()
+                .environment(viewModel)
+        }
+
         Window("SwanBar Settings", id: "settings") {
             SettingsView()
                 .environment(viewModel)

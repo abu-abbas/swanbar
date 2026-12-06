@@ -12,15 +12,13 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             Form {
-                SoftwareUpdateSettings()
-
                 Section {
                     ForEach(viewModel.profiles) { profile in
                         NavigationLink(value: profile.id) {
                             HStack {
                                 if profile.id == viewModel.activeProfileID {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.green)
+                                        .foregroundStyle(.primary)
                                 } else {
                                     Image(systemName: "circle")
                                         .foregroundStyle(.secondary)
@@ -61,6 +59,8 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                SoftwareUpdateSettings()
+
                 Section {
                     switch viewModel.engineState {
                     case .ready:
@@ -70,18 +70,18 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     case .needsInstall(let reason):
                         Text(reason)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.secondary)
                     }
                     if let status = viewModel.helperStatus {
                         ForEach(status.integrityProblems, id: \.self) { problem in
                             Label(problem, systemImage: "exclamationmark.triangle")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(.secondary)
                         }
                         ForEach(status.portConflicts, id: \.self) { conflict in
                             Label("Also using the VPN ports: \(conflict)", systemImage: "exclamationmark.triangle")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     HStack {
@@ -101,10 +101,12 @@ struct SettingsView: View {
                         .disabled(viewModel.engineState == .notBundled || viewModel.isSettingUpEngine)
                     }
                     if let engineMessage = viewModel.engineMessage {
-                        Text(engineMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                        DisclosureGroup("Engine Check Details") {
+                            Text(engineMessage)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
                     }
                     if viewModel.engineInstallErrorDetails != nil {
                         Button("Setup Error Details…") {

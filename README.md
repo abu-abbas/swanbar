@@ -89,14 +89,13 @@ hidden and over an older Homebrew-based setup. Make its **Build and test** check
 once it passes. CI doesn't run again on `main` after the merge, and the release build
 doesn't rerun the tests.
 
-Releases are manual. After merging, open Actions → **Release** → **Run workflow** on
-`main` and pick which part of the version to raise (patch by default). The workflow takes
-the latest `v*` tag, raises the version (the first release uses `MARKETING_VERSION` from
-the Xcode project, so `v1.0.0`), sets the build number to the number of commits on `main`,
-builds SwanBar, packages it as a `.dmg`, tags that commit and publishes a GitHub release
-(`.github/workflows/release.yml`). The release notes are written automatically from the
-pull requests merged since the last release, grouped by label (`.github/release.yml`).
-Nothing is committed back to `main`.
+After merging, run the **Release** workflow on `main` and select the version bump.
+The workflow builds the exact dispatch commit, signs the OTA manifest, and forwards
+the verified DMG, OTA, and engine assets to a separate job that creates a GitHub
+draft with generated release notes. Review the full target SHA and asset set before
+publishing the draft. Publication remains manual. If uploading to the draft fails,
+inspect the draft and the build artifact before retrying. The workflow refuses to
+overwrite an existing draft, release, or tag.
 
 The release build is ad-hoc signed and not notarized, so macOS blocks
 it on first launch. Allow it under System Settings → Privacy & Security → **Open Anyway**,

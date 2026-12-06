@@ -22,7 +22,7 @@ jobs:
     name: Build and test
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Select newest Xcode
         id: xcode
         run: &select-xcode |
@@ -56,13 +56,13 @@ jobs:
     name: Engine (build, dependency check, SBOM, CVE scan)
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Select newest Xcode
         id: xcode
         run: *select-xcode
       - name: Cache engine build
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: build/engine
           key: engine-v2-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('engine/**', 'tools/sbom.sh') }}
@@ -86,7 +86,7 @@ jobs:
             2) echo "::warning::NVD couldn't be reached; the daily CVE scan will check again." ;;
             *) echo "::error::Known CVEs affect the pinned engine versions (see above)."; exit 1 ;;
           esac
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: engine
           path: |
@@ -99,7 +99,7 @@ jobs:
           retention-days: 7
       - name: Cache alternate OTA fixture engine
         id: alternate
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: build/ota-engine
           key: ota-engine-v1-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('engine/**', 'tools/sbom.sh') }}
@@ -110,7 +110,7 @@ jobs:
           cp -R engine tools build/ota-fixture/
           sed -i '' 's/^ENGINE_REVISION=.*/&-ota-ci/' build/ota-fixture/engine/versions.env
           build/ota-fixture/engine/build.sh build/ota-engine
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ota-engine
           path: |
@@ -126,7 +126,7 @@ jobs:
     name: Build isolated VPN test gateway
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build Alpine Linux kernel and initramfs artifact
         run: |
           mkdir -p build/vpn-gateway
@@ -136,7 +136,7 @@ jobs:
             alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 \
             sh /src/build-vpn-gateway.sh
           (cd build/vpn-gateway && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: vpn-gateway
           path: build/vpn-gateway
@@ -150,17 +150,17 @@ jobs:
     env:
       SWANBAR_CI_DIRECT_LINK: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Select newest Xcode
         id: xcode
         run: *select-xcode
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: engine
           path: build/engine
       - name: Restore sanitizer engine cache
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: build/engine-asan
           key: engine-asan-v2-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('engine/**', 'tools/sbom.sh') }}
@@ -169,11 +169,11 @@ jobs:
         run: engine/build.sh --sanitize build/engine-asan
       - name: Save built sanitizer engine before integration tests
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: build/engine-asan
           key: ${{ steps.cache.outputs.cache-primary-key }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: vpn-gateway
           path: build/vpn-gateway
@@ -232,12 +232,12 @@ jobs:
     env:
       SWANBAR_CI_DIRECT_LINK: "1"
     steps: &vpn-data-plane-steps
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           name: engine
           path: build/engine
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: vpn-gateway
           path: build/vpn-gateway
@@ -270,10 +270,10 @@ jobs:
     needs: engine
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Select newest Xcode
         run: *select-xcode
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: engine
           path: build/engine
@@ -285,7 +285,7 @@ jobs:
         run: bash ci/ota-signing-test.sh build/app/SwanBar.app
       - name: Zip
         run: ditto -c -k --keepParent build/app/SwanBar.app build/SwanBar.app.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: app
           path: build/SwanBar.app.zip
@@ -300,8 +300,8 @@ jobs:
       matrix:
         scenario: [clean, upgrade, quarantine]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           name: app
           path: build
@@ -322,16 +322,16 @@ jobs:
       matrix:
         scenario: [startup, recovery]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Select newest Xcode
         run: *select-xcode
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: app
           path: build
       - name: Unzip
         run: ditto -x -k build/SwanBar.app.zip build/app
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: ota-engine
           path: build/ota-engine

@@ -1,7 +1,7 @@
 import Foundation
 
 public nonisolated enum OTADownload {
-    public enum DownloadError: Error { case rejectedResponse, sizeLimit }
+    public enum DownloadError: Error { case rejectedResponse, sizeLimit, missingReleaseAsset, incompleteRelease }
 
     public struct Candidate: Sendable {
         public let release: OTARelease
@@ -14,7 +14,12 @@ public nonisolated enum OTADownload {
     public static func latest(installedBuild: UInt64, installedVersion: String) async throws -> Candidate {
         let key = try OTAReleaseTrust.productionKey()
         let manifest = try await smallAsset("manifest.json", limit: 65_536)
-        let signature = try await smallAsset("manifest.sig", limit: 64)
+        let signature: Data
+        do {
+            signature = try await smallAsset("manifest.sig", limit: 64)
+        } catch DownloadError.missingReleaseAsset {
+            throw DownloadError.incompleteRelease
+        }
         #if arch(arm64)
         let architecture = "arm64"
         #else
@@ -68,6 +73,9 @@ public nonisolated enum OTADownload {
         defer { session.invalidateAndCancel() }
         guard RedirectPolicy.allows(url) else { throw DownloadError.rejectedResponse }
         let (bytes, response) = try await session.bytes(from: url)
+        if let response = response as? HTTPURLResponse, response.statusCode == 404 {
+            throw DownloadError.missingReleaseAsset
+        }
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
               let finalURL = response.url, RedirectPolicy.allows(finalURL) else {
             throw DownloadError.rejectedResponse

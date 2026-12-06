@@ -38,6 +38,7 @@ final class VPNViewModel {
     var trafficHistory: [TrafficSample] = []
     var lastErrorMessage: String?
     var connectSteps: [ConnectStep] = []
+    var verifiedUpdate: OTADownload.Candidate?
     var connectionDetails: VPNConnectionDetails?
 
     /// Whether SwanBar's helper and bundled strongSwan engine are installed and match this

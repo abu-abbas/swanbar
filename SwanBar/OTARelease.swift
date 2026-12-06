@@ -18,7 +18,7 @@ public nonisolated struct OTARelease: Decodable, Sendable {
     public let releaseNotes: String
 
     public enum VerificationError: Error, Equatable {
-        case invalidSignature, invalidMetadata, staleRelease, incompatibleRelease
+        case invalidSignature, invalidMetadata, staleRelease, expiredRelease, incompatibleRelease
         case invalidArtifactSource, artifactSizeMismatch, artifactDigestMismatch, stagingFailed
     }
 
@@ -45,9 +45,10 @@ public nonisolated struct OTARelease: Decodable, Sendable {
               release.sha256.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil else {
             throw VerificationError.invalidMetadata
         }
-        guard release.build > buildFloor, !version.lexicographicallyPrecedes(installed), release.expiresAt > now else {
+        guard release.build > buildFloor, !version.lexicographicallyPrecedes(installed) else {
             throw VerificationError.staleRelease
         }
+        guard release.expiresAt > now else { throw VerificationError.expiredRelease }
         let running = [osVersion.majorVersion, osVersion.minorVersion, osVersion.patchVersion]
         guard release.bundleIdentifier == "io.github.abu-abbas.SwanBar",
               release.architecture == architecture, architecture == "arm64",
