@@ -188,6 +188,9 @@ struct SwanBarApp: App {
     @State private var lifecycle = AppLifecycle.shared
 
     init() {
+        // Record the running build's identity before anything can replace
+        // the bundle on disk.
+        _ = EngineSetup.ownCDHash()
         CommandLineMode.runIfRequested()
         AppLifecycle.shared.start()
     }

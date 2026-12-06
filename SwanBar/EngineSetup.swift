@@ -233,7 +233,14 @@ nonisolated enum EngineSetup {
 
     // MARK: - Helpers
 
-    static func ownCDHash() -> String? {
+    /// The CDHash of the running build. Signing information is read through
+    /// the bundle on disk, so after an update replaces the bundle a later
+    /// read would return the new build's hash. Read it once, at launch.
+    private static let launchCDHash: String? = readOwnCDHash()
+
+    static func ownCDHash() -> String? { launchCDHash }
+
+    private static func readOwnCDHash() -> String? {
         var code: SecCode?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
         var staticCode: SecStaticCode?
