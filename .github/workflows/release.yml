@@ -84,9 +84,15 @@ jobs:
         env:
           BUMP: ${{ inputs.bump }}
           EXPECTED_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           last="$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           if [ -n "$last" ]; then
+            if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$last" |
+              jq -e --arg tag "$last" '.tag_name == $tag and (.draft | not)' >/dev/null; then
+              echo "::error::$last has no matching published release. Finish or reconcile the existing release first."
+              exit 1
+            fi
             IFS=. read -r major minor patch <<< "${last#v}"
             case "$BUMP" in
               major) major=$((major + 1)); minor=0; patch=0 ;;
@@ -223,6 +229,23 @@ jobs:
             echo "::error::$tag already has a tag or release. Existing data was left intact."
             exit 1
           fi
+          ota_asset="SwanBar-$VERSION-ota.zip"
+          ota_url="https://github.com/$GH_REPO/releases/download/$tag/$ota_asset"
+          ota_digest="$(sha256sum "$ota_asset" | cut -d ' ' -f 1)"
+          ota_size="$(wc -c < "$ota_asset" | tr -d '[:space:]')"
+          jq -e --arg version "$VERSION" --arg file "$ota_asset" --arg url "$ota_url" \
+            --arg digest "$ota_digest" --argjson size "$ota_size" \
+            '.version == $version and .artifactFilename == $file and .artifactURL == $url and
+             .sha256 == $digest and .artifactSize == $size' manifest.json
+          ref="refs/tags/$tag"
+          gh api --method POST "repos/$GH_REPO/git/refs" -f ref="$ref" -f sha="$COMMIT" >/dev/null
+          echo "Created tag $tag at $COMMIT. If interrupted, follow README release recovery before retrying."
+          verify_tag() {
+            gh api "repos/$GH_REPO/git/ref/tags/$tag" |
+              jq -e --arg ref "$ref" --arg sha "$COMMIT" \
+                '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null
+          }
+          verify_tag
           pending_title="[UNVERIFIED - DO NOT PUBLISH] SwanBar $tag (run $GITHUB_RUN_ID)"
           created="$(gh api --method POST "repos/$GH_REPO/releases" \
             -f tag_name="$tag" -f target_commitish="$COMMIT" -f name="$pending_title" \
@@ -245,14 +268,16 @@ jobs:
                 --data-binary "@$asset" "$upload_base?name=$asset" >/dev/null
           done
           release="$(gh api "repos/$GH_REPO/releases/$release_id")"
-          jq -e --arg sha "$COMMIT" --arg title "$pending_title" \
-            '.draft and .target_commitish == $sha and .name == $title' <<< "$release"
+          jq -e --arg sha "$COMMIT" --arg title "$pending_title" --arg tag "$tag" \
+            '.draft and .target_commitish == $sha and .name == $title and .tag_name == $tag' <<< "$release"
           expected_assets="$(awk '{print $2 "\tsha256:" $1}' release-inventory.sha256 | LC_ALL=C sort)"
           uploaded_assets="$(jq -r '.assets[] | select(.state == "uploaded") | [.name,.digest] | @tsv' <<< "$release" | LC_ALL=C sort)"
           if [[ "$uploaded_assets" != "$expected_assets" ]]; then
             echo "::error::The uploaded asset inventory differs from the verified build."
             false
           fi
-          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -f name="SwanBar $tag" \
-            --jq '.draft' | grep -Fx true
+          verify_tag
+          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -f name="SwanBar $tag" |
+            jq -e --arg tag "$tag" --arg sha "$COMMIT" --arg title "SwanBar $tag" \
+              '.draft and .tag_name == $tag and .target_commitish == $sha and .name == $title'
           trap - ERR

@@ -20,6 +20,7 @@ bounded() {
   python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
 }
 cleanup() {
+  if [ "${download_server_pid:-}" ]; then kill "$download_server_pid" 2>/dev/null || true; fi
   if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
   bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -144,6 +145,21 @@ grep -F "artifactSizeMismatch" "$work/tampered"
 test "$(baseline)" = 100
 mv "$work/original" "$work/request/archive"
 
+# Stream the actual signed candidate through the production downloader before
+# the successful privileged install. Tampering above still exercises root verification.
+mkdir "$work/served"
+mv "$work/request/archive" "$work/served/update.zip"
+python3 ci/ota-http-fixture.py "$work/served" "$work/download-port" > "$work/download-server.log" 2>&1 &
+download_server_pid=$!
+for i in {1..50}; do
+  if [ -s "$work/download-port" ]; then break; fi
+  sleep 0.1
+done
+xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift SwanBar/OTADownload.swift \
+  "$work/core/SwanBar/OTAReleaseTrust.swift" ci/OTAFixtureDownload.swift -o "$work/download-fixture"
+"$work/download-fixture" "http://127.0.0.1:$(cat "$work/download-port")/update.zip" "$work/request"
+kill "$download_server_pid"
+download_server_pid=
 if ! attempt "$work/request"; then
   stat -f '%Sp %N' "$installed" "$installed/Contents/MacOS" "$app_bin"
   sudo /usr/bin/log show --last 3m --style compact \
