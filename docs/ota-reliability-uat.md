@@ -8,7 +8,17 @@ After the owner repaired the release tag, the native client repeatedly
 timed out at the GitHub CDN. On the same Mac, curl received all 6,025,882
 bytes in about 2.84 seconds, with the expected SHA-256.
 
-The duration and hash are owner observations. They do not establish a
+A separate Linux cloud run using curl with HTTPS-only redirects received
+HTTP 200 over HTTP/2 after one redirect. It downloaded the same 6,025,882
+bytes in 0.720 seconds. SHA-256 matched
+`7a469db476433ee3058999577c8ef33ca197e8bcbcc5b3e57b32b38ec2ad95cc`.
+To repeat the check, use the canonical GitHub release asset URL and
+`curl --disable --proto '=https' --proto-redir '=https' --location --fail
+--silent --show-error --max-time 25 --output <private-temporary-file>`.
+Record the HTTP result, duration, bytes and file hash. Avoid verbose
+headers or the effective redirect URL.
+
+The original Mac measurements are owner observations. They do not establish a
 cause for the Native Foundation timeout. The original artifact code
 iterated one asynchronous byte at a time and awaited UI progress for each
 64 KiB block. The new delegate processes Foundation data chunks on a

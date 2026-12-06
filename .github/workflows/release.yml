@@ -233,12 +233,13 @@ jobs:
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$COMMIT" == "$EXPECTED_COMMIT" ]]
-          printf '%s  release-inventory.sha256\n' "$INVENTORY" | sha256sum --strict -c -
-          sha256sum --strict -c release-inventory.sha256
-          mapfile -t assets < <(cut -c 67- release-inventory.sha256)
+          printf '%s  release-inventory.sha256\n' "$INVENTORY" | shasum -a 256 --strict -c -
+          shasum -a 256 --strict -c release-inventory.sha256
+          assets=()
+          while IFS= read -r asset; do assets+=("$asset"); done < <(cut -c 67- release-inventory.sha256)
           test "${#assets[@]}" -eq 10
           test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 11
-          sha256sum --strict -c "SwanBar-$VERSION.dmg.sha256" "SwanBar-$VERSION-ota.zip.sha256"
+          shasum -a 256 --strict -c "SwanBar-$VERSION.dmg.sha256" "SwanBar-$VERSION-ota.zip.sha256"
           tag="v$VERSION"
           tags="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
           releases="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')"
@@ -253,7 +254,7 @@ jobs:
           fi
           ota_asset="SwanBar-$VERSION-ota.zip"
           ota_url="https://github.com/$GH_REPO/releases/download/$tag/$ota_asset"
-          ota_digest="$(sha256sum "$ota_asset" | cut -d ' ' -f 1)"
+          ota_digest="$(shasum -a 256 "$ota_asset" | cut -d ' ' -f 1)"
           ota_size="$(wc -c < "$ota_asset" | tr -d '[:space:]')"
           jq -e --arg version "$VERSION" --arg file "$ota_asset" --arg url "$ota_url" \
             --arg digest "$ota_digest" --argjson size "$ota_size" \

@@ -46,6 +46,8 @@ jobs:
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Run unit tests
         run: swift test
+      - name: Validate release workflow recovery with mock GitHub state
+        run: python3 ci/release-workflow-test.py
       - name: Check shell scripts
         run: |
           for script in Helper/install.sh Helper/uninstall.sh engine/*.sh tools/*.sh ci/*.sh; do
