@@ -138,6 +138,23 @@ if [ "$scenario" = legacy ]; then
   done
   ! pgrep -x SwanBar >/dev/null
   echo "The legacy coordinator restored the exact v1.2.2 app, helper and engine after failed startup."
+  # The restored v1.2.2 helper restarts and finishes its post-recovery cleanup under
+  # the installer lock. That version refuses a new install while the lock is held
+  # instead of waiting, so let the cleanup finish before the real upgrade attempt.
+  lock="/var/run/$label.install.lock"
+  for i in {1..120}; do
+    holder="$(sudo cat "$lock" 2>/dev/null | tr -cd '0-9' || true)"
+    if [ -z "$holder" ] || ! sudo kill -0 "$holder" 2>/dev/null; then break; fi
+    if [ "$i" = 1 ]; then
+      echo "Waiting for the installer lock held by:"
+      ps -o pid,etime,command -p "$holder" || true
+    fi
+    sleep 0.5
+  done
+  if [ -n "$holder" ] && sudo kill -0 "$holder" 2>/dev/null; then
+    echo "The legacy installer lock stayed held by $holder." >&2
+    exit 1
+  fi
   release "$new_app" 1.2.3 101 "$work/request"
 
   # The app drives the legacy installer and terminates itself after its call
