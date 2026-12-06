@@ -708,7 +708,9 @@ time.sleep(600)
   # Late approval: the launch stays blocked for the whole window. The update
   # rolls back, and opening SwanBar afterwards must not install anything.
   mkdir "$work/late"
-  stage_app "$work/late/SwanBar.app" 1.0.7 107
+  # Like the other failed candidates, carry the alternate engine so the
+  # check below proves the exact preceding engine directory came back.
+  stage_app "$work/late/SwanBar.app" 1.0.7 107 alternate
   release "$work/late/SwanBar.app" 1.0.7 107 "$work/late-request"
   hold_handover_lease
   if attempt "$work/late-request" > "$work/late-install" 2>&1; then
@@ -724,7 +726,15 @@ time.sleep(600)
   sleep 2
   await_only_app "$predecessor_pid"
   test "$(baseline)" = 101
-  test -z "$(pending_phase)"
+  # The regular helper finishes restored cleanup after the watchdog exits.
+  for i in {1..200}; do
+    if [ -z "$(pending_phase)" ] && [ ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then break; fi
+    sleep 0.25
+  done
+  if [ -n "$(pending_phase)" ] || [ -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then
+    echo "Late-approval rollback did not finish: phase '$(pending_phase)'" >&2
+    exit 1
+  fi
   assert_restored_engine
   assert_no_quarantine
   echo "A launch approved after the window left the restored version and its process in place."
