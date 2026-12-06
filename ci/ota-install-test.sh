@@ -84,6 +84,22 @@ release() {
   mv "$archive" "$request/archive"
   chmod 600 "$request/"*
 }
+wait_for_install_lock() {
+  # The v1.2.2 helper refuses an install while anything holds the installer lock
+  # instead of waiting, so the legacy scenario waits here and logs the holder.
+  local lock="/var/run/$label.install.lock" holder=""
+  for i in {1..120}; do
+    holder="$(sudo cat "$lock" 2>/dev/null | tr -cd '0-9' || true)"
+    if [ -z "$holder" ] || ! sudo kill -0 "$holder" 2>/dev/null; then return 0; fi
+    if [ "$i" = 1 ]; then
+      echo "Waiting for the installer lock held by:"
+      ps -o pid,ppid,etime,command -p "$holder" || true
+    fi
+    sleep 0.5
+  done
+  echo "The installer lock stayed held by $holder." >&2
+  return 1
+}
 baseline() { sudo sed -n '1p' /Library/SwanBar/config/installed-release; }
 attempt() { sudo "$privileged" --ota-install "$1"; }
 stop_fixture_app() {
@@ -121,12 +137,16 @@ if [ "$scenario" = legacy ]; then
   xcrun swiftc "$work/legacy-fail.swift" -o "$work/legacy-failure/SwanBar.app/Contents/MacOS/SwanBar"
   codesign --force --sign - --options runtime "$work/legacy-failure/SwanBar.app"
   release "$work/legacy-failure/SwanBar.app" 1.2.3 101 "$work/legacy-failed-request"
+  wait_for_install_lock
   open -n -a "$installed" --args "--ota-ci-request=$work/legacy-failed-request"
   for i in {1..240}; do
     if [ -s "$work/legacy-failed-request/legacy-result" ]; then break; fi
     sleep 0.5
   done
-  grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"
+  if ! grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"; then
+    cat "$work/legacy-failed-request/legacy-result" || true
+    exit 1
+  fi
   test "$(baseline)" = 100
   cmp "$legacy_app/Contents/MacOS/SwanBar" "$app_bin"
   cmp "$legacy_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
@@ -138,23 +158,7 @@ if [ "$scenario" = legacy ]; then
   done
   ! pgrep -x SwanBar >/dev/null
   echo "The legacy coordinator restored the exact v1.2.2 app, helper and engine after failed startup."
-  # The restored v1.2.2 helper restarts and finishes its post-recovery cleanup under
-  # the installer lock. That version refuses a new install while the lock is held
-  # instead of waiting, so let the cleanup finish before the real upgrade attempt.
-  lock="/var/run/$label.install.lock"
-  for i in {1..120}; do
-    holder="$(sudo cat "$lock" 2>/dev/null | tr -cd '0-9' || true)"
-    if [ -z "$holder" ] || ! sudo kill -0 "$holder" 2>/dev/null; then break; fi
-    if [ "$i" = 1 ]; then
-      echo "Waiting for the installer lock held by:"
-      ps -o pid,etime,command -p "$holder" || true
-    fi
-    sleep 0.5
-  done
-  if [ -n "$holder" ] && sudo kill -0 "$holder" 2>/dev/null; then
-    echo "The legacy installer lock stayed held by $holder." >&2
-    exit 1
-  fi
+  wait_for_install_lock
   release "$new_app" 1.2.3 101 "$work/request"
 
   # The app drives the legacy installer and terminates itself after its call
