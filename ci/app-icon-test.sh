@@ -1,5 +1,6 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "App icon validation failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 app="$(cd "${1:?pass built SwanBar.app}" && pwd)"
 python3 ci/check-icon-catalog.py
 python3 tools/make_app_icon.py --check-geometry
