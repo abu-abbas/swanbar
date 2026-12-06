@@ -47,7 +47,12 @@ struct MenuBarView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("SwanBar").font(.headline)
                 Label {
-                    Text(viewModel.statusText).lineLimit(2)
+                    HStack(spacing: 4) {
+                        Text(viewModel.statusText).lineLimit(2)
+                        if viewModel.isConnected, let start = viewModel.connectedSince {
+                            Text(start, style: .timer).monospacedDigit()
+                        }
+                    }
                 } icon: {
                     Circle().fill(statusColor).frame(width: 7, height: 7)
                 }
@@ -57,6 +62,7 @@ struct MenuBarView: View {
             Spacer()
             if let update = viewModel.verifiedUpdate, update.release.expiresAt > Date() {
                 Button {
+                    viewModel.softwareUpdateNavigationRequest = UUID()
                     openWindow(id: "settings")
                 } label: {
                     Image(systemName: "arrow.down.circle")

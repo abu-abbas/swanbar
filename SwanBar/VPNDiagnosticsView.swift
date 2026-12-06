@@ -8,16 +8,27 @@ struct VPNDiagnosticsView: View {
     @State private var selected: UUID?
     @State private var task: Task<Void, Never>?
     @State private var endpoint = ""
+    @State private var internetEndpoint = ""
+    @State private var seconds = 12
+    @State private var mebibytes = 8
     @State private var confirmTransfer = false
+    @State private var upload = false
     @State private var confirmClear = false
     @State private var message: String?
 
-    private var history: [DiagnosticReport] {
-        (try? JSONDecoder().decode([DiagnosticReport].self, from: historyData)) ?? []
+    private struct HistoryEntry: Codable, Identifiable {
+        let profileID: String
+        let test: String
+        let report: DiagnosticReport
+        var id: UUID { report.id }
+    }
+
+    private var history: [HistoryEntry] {
+        (try? JSONDecoder().decode([HistoryEntry].self, from: historyData)) ?? []
     }
 
     private var report: DiagnosticReport? {
-        history.first { $0.id == selected } ?? history.first
+        (history.first { $0.id == selected } ?? history.first)?.report
     }
 
     var body: some View {
@@ -25,11 +36,16 @@ struct VPNDiagnosticsView: View {
             Section("Connection") {
                 LabeledContent("Profile", value: vpn.profileName)
                 LabeledContent("Status", value: vpn.statusText)
+                if let connectedSince = vpn.connectedSince {
+                    LabeledContent("Duration") { Text(connectedSince, style: .timer).monospacedDigit() }
+                }
                 LabeledContent("Authentication", value: "IKEv1 · PSK+XAuth")
                 LabeledContent("Engine", value: vpn.helperStatus?.engineID ?? "Unknown")
+                TextField("Optional Internet HTTPS endpoint", text: $internetEndpoint)
                 HStack {
                     Button("Run Diagnostics", action: run)
-                        .disabled(task != nil || vpn.state == .connecting || vpn.state == .disconnecting)
+                        .disabled(task != nil || vpn.state == .connecting || vpn.state == .disconnecting
+                                  || (!internetEndpoint.isEmpty && VPNDiagnostics.throughputURL(internetEndpoint) == nil))
                     if task != nil {
                         ProgressView().controlSize(.small)
                         Button("Cancel") { task?.cancel() }
@@ -38,11 +54,17 @@ struct VPNDiagnosticsView: View {
                 if let message { Text(message).foregroundStyle(.secondary) }
             }
             Section("Throughput") {
-                TextField("HTTPS download endpoint", text: $endpoint)
-                Text("Use an endpoint you are authorized to test. Downloads up to 8 MiB. IPsec traversal is unverified.")
+                TextField("Authorized HTTPS endpoint", text: $endpoint)
+                Toggle("Measure upload (HTTPS PUT)", isOn: $upload).disabled(task != nil)
+                Stepper("Time limit: \(seconds) s", value: $seconds, in: 4...20)
+                if !upload {
+                    Stepper("Byte limit: \(mebibytes) MiB", value: $mebibytes, in: 1...8)
+                }
+                Text(upload ? "Uploads a generated 1 MiB sample. The destination must accept PUT."
+                            : "Download route attribution is unverified.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button("Test Download…") { confirmTransfer = true }
+                Button(upload ? "Test Upload…" : "Test Download…") { confirmTransfer = true }
                     .disabled(task != nil || VPNDiagnostics.throughputURL(endpoint) == nil
                               || vpn.state == .connecting || vpn.state == .disconnecting)
             }
@@ -50,7 +72,9 @@ struct VPNDiagnosticsView: View {
                 if !history.isEmpty {
                     Picker("Report", selection: Binding(get: { report?.id }, set: { selected = $0 })) {
                         ForEach(history) { item in
-                            Text(item.date.formatted(date: .abbreviated, time: .standard)).tag(Optional(item.id))
+                            let profile = vpn.profiles.first { $0.id == item.profileID }?.displayName ?? "Deleted profile"
+                            Text("\(item.report.date.formatted(date: .abbreviated, time: .standard)) · \(item.test) · \(profile)")
+                                .tag(Optional(item.id))
                         }
                     }
                 }
@@ -72,8 +96,8 @@ struct VPNDiagnosticsView: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 560, minHeight: 480)
-        .confirmationDialog("Start a download from the specified endpoint?", isPresented: $confirmTransfer) {
-            Button("Start Download", action: throughput)
+        .confirmationDialog(upload ? "Upload a 1 MiB sample to this endpoint?" : "Download from this endpoint?", isPresented: $confirmTransfer) {
+            Button(upload ? "Start Upload" : "Start Download", action: throughput)
         }
         .confirmationDialog("Delete the local diagnostic history?", isPresented: $confirmClear) {
             Button("Delete History", role: .destructive) {
@@ -89,32 +113,45 @@ struct VPNDiagnosticsView: View {
     private func run() {
         let profile = vpn.activeProfile
         let connected = vpn.isConnected
-        start {
-            try await VPNDiagnostics.run(gateway: profile.gateway, hostname: profile.internalTestHostname, connected: connected)
+        let internet = VPNDiagnostics.throughputURL(internetEndpoint)
+        start(test: "Connectivity") {
+            try await VPNDiagnostics.run(gateway: profile.gateway, hostname: profile.internalTestHostname, connected: connected, internet: internet)
         }
     }
 
     private func throughput() {
         guard let url = VPNDiagnostics.throughputURL(endpoint) else { return }
         let connected = vpn.isConnected
-        start {
+        let uploading = upload
+        let timeLimit = seconds
+        let byteLimit = mebibytes
+        start(test: uploading ? "Upload" : "Download") {
             var result = DiagnosticReport(connected: connected)
-            result.downloadMbps = try await VPNDiagnostics.download(url)
-            result.checks.append(.init(name: "Download", outcome: result.downloadMbps == nil
-                ? "No measurement within test bounds" : "Measured. IPsec traversal unverified."))
+            let started = ContinuousClock.now
+            let measurement = try await VPNDiagnostics.transfer(url, upload: uploading, seconds: timeLimit, mebibytes: byteLimit)
+            result.durationSeconds = VPNDiagnostics.elapsed(since: started)
+            if uploading { result.uploadMbps = measurement.rate } else { result.downloadMbps = measurement.rate }
+            result.checks.append(.init(name: uploading ? "Upload" : "Download", outcome: measurement.outcome))
             return result
         }
     }
 
-    private func start(_ operation: @escaping @MainActor () async throws -> DiagnosticReport) {
+    private func start(test: String, _ operation: @escaping @MainActor () async throws -> DiagnosticReport) {
         guard task == nil else { return }
-        message = nil
+        let profileID = vpn.activeProfileID
+        message = "Running \(test.lowercased())…"
         task = Task {
             defer { task = nil }
             do {
                 let result = try await operation()
                 try Task.checkCancellation()
-                historyData = try JSONEncoder().encode(Array(([result] + history).prefix(20)))
+                let entry = HistoryEntry(profileID: profileID, test: test, report: result)
+                historyData = try JSONEncoder().encode(Array(([entry] + history).prefix(20)))
+                if test == "Connectivity" {
+                    message = result.latency == nil ? "Finished with partial results." : "Connectivity checks finished."
+                } else {
+                    message = result.downloadMbps == nil && result.uploadMbps == nil ? "Measurement unavailable." : "Measurement complete."
+                }
                 selected = result.id
             } catch is CancellationError {
                 message = "Diagnostics cancelled."
@@ -133,7 +170,7 @@ struct VPNDiagnosticsView: View {
             do {
                 let data = switch url.pathExtension.lowercased() {
                 case "json": try JSONEncoder().encode(report)
-                case "md": Data(("# SwanBar VPN Diagnostics\n\n" + report.summary.split(separator: "\n").dropFirst().map { "- " + $0 }.joined(separator: "\n")).utf8)
+                case "md": Data(("# SwanBar VPN Diagnostics\n\n" + report.summary.split(separator: "\n").dropFirst().map { "- " + String($0) }.joined(separator: "\n")).utf8)
                 default: Data(report.summary.utf8)
                 }
                 try data.write(to: url, options: .atomic)

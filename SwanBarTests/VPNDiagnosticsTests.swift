@@ -29,6 +29,15 @@ final class VPNDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testInvalidTransferLimitsAreRejectedBeforeNetworkUse() async throws {
+        let endpoint = try XCTUnwrap(VPNDiagnostics.throughputURL("https://example.invalid/"))
+        let result = try await VPNDiagnostics.transfer(endpoint, upload: true, seconds: 200, mebibytes: 8)
+        XCTAssertNil(result.rate)
+        XCTAssertEqual(result.outcome, "Unsupported transfer limits")
+        XCTAssertEqual(VPNDiagnostics.curlFailure(6), "DNS resolution failed")
+        XCTAssertEqual(VPNDiagnostics.curlFailure(60), "TLS verification or negotiation failed")
+    }
+
     func testExportUsesMeasurementAndUnverifiedRoute() throws {
         var report = DiagnosticReport(connected: true)
         report.downloadMbps = 12
