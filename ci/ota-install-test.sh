@@ -102,7 +102,9 @@ if [ "$scenario" = legacy ]; then
   legacy="$PWD/build/legacy-source"
   test "$(git -C "$legacy" rev-parse HEAD)" = cc69afabe3e8e66dbe7c2c6962a2a714f4ea46b8
   python3 ci/build-legacy-ota-fixture.py "$legacy" "$pin"
-  bash "$legacy/tools/build-app.sh" "$alternate" "$work/old" MARKETING_VERSION=1.2.2 CURRENT_PROJECT_VERSION=100
+  # Build with the release runner's normal mode mask. The test's private
+  # staging parent is still 0700, but the installed bundle must be readable.
+  (umask 022; bash "$legacy/tools/build-app.sh" "$alternate" "$work/old" MARKETING_VERSION=1.2.2 CURRENT_PROJECT_VERSION=100)
   stage_app "$work/new/SwanBar.app" 1.2.3 101
   legacy_app="$work/old/SwanBar.app"
   new_app="$work/new/SwanBar.app"

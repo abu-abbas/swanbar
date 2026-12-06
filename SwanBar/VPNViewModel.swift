@@ -181,6 +181,8 @@ final class VPNViewModel {
         }
         if activeProfileID == id {
             activeProfileID = profiles[0].id
+            credentialAccessMessage = nil
+            if lastErrorMessage == "Keychain access failed" { lastErrorMessage = nil }
         }
         persistProfiles()
     }
