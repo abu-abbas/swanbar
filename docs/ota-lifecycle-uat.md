@@ -52,3 +52,15 @@ The older predecessor does not implement the user lease or its UI
 gating. The new successor waits for it to exit after acknowledging
 health. A successful transition from v1.2.2 does not establish the
 behavior of upgrades where both versions implement the handover.
+
+
+## Legacy source fixture
+
+The legacy CI job builds the v1.2.2 app and helper from the exact published
+source commit with fixture build numbers and a temporary signing pin. A
+CI-only launch trigger drives the legacy application's verified snapshot,
+staging, and installer call. Noninteractive sudo replaces the admin dialog
+on the disposable runner. The predecessor exits itself when installation
+returns successfully. CI verifies distinct binaries, installed app and
+helper bytes, the engine, and one successor holding the GUI lease. Actual
+Gatekeeper approval and login Keychain access remain physical Mac checks.

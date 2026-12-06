@@ -12,6 +12,8 @@ enum LegacyOTAProbe {
         DispatchQueue.main.async {
             Task {
                 let directory = URL(fileURLWithPath: path, isDirectory: true)
+                try? Data(String(ProcessInfo.processInfo.processIdentifier).utf8)
+                    .write(to: directory.appendingPathComponent("legacy-pid"), options: .atomic)
                 let result = await Task.detached {
                     Result {
                         let manifest = try Data(contentsOf: directory.appendingPathComponent("manifest"))

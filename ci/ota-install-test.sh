@@ -128,12 +128,16 @@ if [ "$scenario" = legacy ]; then
       --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
     exit 1
   fi
+  predecessor="$(cat "$work/request/legacy-pid")"
   for i in {1..60}; do
     running="$(pgrep -x SwanBar || true)"
-    if [[ "$running" =~ ^[0-9]+$ ]]; then break; fi
+    if [[ "$running" =~ ^[0-9]+$ ]] && [ "$running" != "$predecessor" ] &&
+       lsof -a -p "$running" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null; then break; fi
     sleep 0.25
   done
   [[ "$running" =~ ^[0-9]+$ ]]
+  test "$running" != "$predecessor"
+  lsof -a -p "$running" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null
   open -n -a "$installed"
   for i in {1..60}; do
     if [ "$(pgrep -x SwanBar || true)" = "$running" ]; then break; fi

@@ -16,12 +16,12 @@ def replace_once(file, original, replacement):
 
 
 trust = root / "SwanBar/OTAReleaseTrust.swift"
-lines = trust.read_text().splitlines()
-key = next(line for line in lines if "private static let productionKeyBase64 =" in line)
+key = next(line for line in trust.read_text().splitlines() if "private static let productionKeyBase64 =" in line)
 replace_once(trust.name, key, f'    private static let productionKeyBase64 = "{pin}"')
 shutil.copyfile("ci/LegacyOTAProbe.swift", root / "SwanBar/LegacyOTAProbe.swift")
 replace_once("SwanBarApp.swift", "        CommandLineMode.runIfRequested()",
              "        CommandLineMode.runIfRequested()\n        LegacyOTAProbe.start()")
 source = '        let result = try ProcessRunner.run("/usr/bin/osascript", ["-e", script], timeout: 900)'
-replace_once("EngineSetup.swift", source,
-             '        let result = try ProcessRunner.run("/usr/bin/sudo", ["-n", PrivilegedPaths.helperExecutable, "--ota-install", request.path], timeout: 900)')
+guard = '\n        guard result.exitCode == 0 else {'
+replace_once("EngineSetup.swift", source + guard,
+             '        let result = try ProcessRunner.run("/usr/bin/sudo", ["-n", PrivilegedPaths.helperExecutable, "--ota-install", request.path], timeout: 900)' + guard)
