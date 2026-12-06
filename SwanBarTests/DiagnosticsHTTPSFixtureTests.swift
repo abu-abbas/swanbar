@@ -4,44 +4,16 @@ import XCTest
 
 final class DiagnosticsHTTPSFixtureTests: XCTestCase {
     func testCurlBoundsTrustSingleTargetAndCancellation() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: root) }
-        let key = root.appendingPathComponent("key.pem")
-        let cert = root.appendingPathComponent("cert.pem")
-        let config = root.appendingPathComponent("tls.cnf")
+        guard let directory = ProcessInfo.processInfo.environment["SWANBAR_DIAGNOSTICS_TEST_FIXTURE"] else {
+            throw XCTSkip("Use bash ci/ota-test-fixture.sh swift test to supply a loopback HTTPS fixture")
+        }
+        let root = URL(fileURLWithPath: directory, isDirectory: true)
+        let cert = root.appendingPathComponent("ca.pem")
         let marker = root.appendingPathComponent("request")
         let portFile = root.appendingPathComponent("port")
         let payloads = root.appendingPathComponent("payloads")
         try FileManager.default.createDirectory(at: payloads, withIntermediateDirectories: false)
-        try """
-        [req]
-        distinguished_name = subject
-        x509_extensions = tls
-        prompt = no
-        [subject]
-        CN = localhost
-        [tls]
-        subjectAltName = IP:127.0.0.1
-        basicConstraints = critical, CA:TRUE
-        """.write(to: config, atomically: true, encoding: .utf8)
-        try ProcessRunner.runChecked("/usr/bin/openssl", [
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", config.path,
-            "-keyout", key.path, "-out", cert.path,
-        ])
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        process.arguments = ["python3", repository.appendingPathComponent("ci/diagnostics-https-fixture.py").path, root.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        defer {
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
-        }
-        try await waitForFile(portFile)
+        defer { try? FileManager.default.removeItem(at: payloads) }
         let port = try XCTUnwrap(Int(String(contentsOf: portFile, encoding: .utf8)))
         func endpoint(_ path: String) throws -> URL {
             try XCTUnwrap(URL(string: "https://127.0.0.1:\(port)\(path)"))
@@ -80,7 +52,7 @@ final class DiagnosticsHTTPSFixtureTests: XCTestCase {
 
     private func waitForFile(_ path: URL) async throws {
         for _ in 0..<100 {
-            if let values = try? path.resourceValues(forKeys: [.fileSizeKey]), (values.fileSize ?? 0) > 0 {
+            if let data = try? Data(contentsOf: path), !data.isEmpty {
                 return
             }
             try await Task.sleep(for: .milliseconds(50))

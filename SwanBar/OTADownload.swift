@@ -230,8 +230,14 @@ public nonisolated enum OTADownload {
             }
             guard let certificate = SecCertificateCreateWithData(nil, anchor as CFData),
                   SecTrustSetAnchorCertificates(trust, [certificate] as CFArray) == errSecSuccess,
-                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
-                  SecTrustEvaluateWithError(trust, nil) else {
+                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess else {
+                failure = problem("fixture-trust-configuration")
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            var trustError: CFError?
+            guard SecTrustEvaluateWithError(trust, &trustError) else {
+                failure = problem("fixture-trust-\(trustError.map { CFErrorGetCode($0) } ?? 0)")
                 completionHandler(.cancelAuthenticationChallenge, nil)
                 return
             }
