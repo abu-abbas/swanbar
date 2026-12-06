@@ -42,14 +42,26 @@ final class OTADownloadTests: XCTestCase {
         server.arguments = ["python3", repo.appendingPathComponent("ci/ota-http-fixture.py").path,
                             root.path, portFile.path, cert.path, key.path]
         server.standardOutput = FileHandle.nullDevice
-        server.standardError = FileHandle.nullDevice
+        let serverErrors = root.appendingPathComponent("server-stderr")
+        XCTAssertTrue(FileManager.default.createFile(atPath: serverErrors.path, contents: nil))
+        let errorOutput = try FileHandle(forWritingTo: serverErrors)
+        defer { try? errorOutput.close() }
+        server.standardError = errorOutput
         try server.run()
         defer {
             if server.isRunning { server.terminate() }
             server.waitUntilExit()
         }
-        try await waitForFile(portFile)
-        let port = try XCTUnwrap(Int(String(contentsOf: portFile, encoding: .utf8)))
+        var readyPort: Int?
+        for _ in 0..<100 {
+            if let text = try? String(contentsOf: portFile, encoding: .utf8), let port = Int(text) {
+                readyPort = port
+                break
+            }
+            if !server.isRunning { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let port = try XCTUnwrap(readyPort, (try? String(contentsOf: serverErrors, encoding: .utf8)) ?? "No fixture port")
         func fetch(_ path: String, budget: Double = 10, idle: Double = 2, trusted: Bool = true,
                    progress: @Sendable @escaping (OTADownload.Progress) -> Void = { _ in }) async throws -> FileHandle {
             let url = try XCTUnwrap(URL(string: "https://127.0.0.1:\(port)\(path)"))
@@ -120,16 +132,6 @@ final class OTADownloadTests: XCTestCase {
             } catch is CancellationError {}
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path), [])
         }
-    }
-
-    private func waitForFile(_ file: URL, requireContents: Bool = true) async throws {
-        for _ in 0..<100 {
-            if FileManager.default.fileExists(atPath: file.path),
-               let values = try? file.resourceValues(forKeys: [.fileSizeKey]),
-               !requireContents || (values.fileSize ?? 0) > 0 { return }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        throw CocoaError(.fileReadNoSuchFile)
     }
 
     private func authenticatedRelease(_ artifact: Data) throws -> OTARelease {

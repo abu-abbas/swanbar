@@ -54,3 +54,15 @@ it does not model GitHub CDN routing or HTTP protocol negotiation.
   helper, engine, icon, baseline, profiles and credentials are intact.
 - [ ] If a failure occurs, record its stage, code, HTTP status, hostname,
   elapsed time and byte counts. Avoid copying signed CDN URLs or raw errors.
+
+### Native menu bar image
+
+- [ ] The approved swan and orange beak appear in the status item, with no
+  enclosing shape or fill. Clicking it opens the same popover.
+- [ ] Verify the swan on light and dark menu-bar backgrounds, including
+  switching macOS appearance while SwanBar is open.
+- [ ] Check sizing and edges on a Retina display and, if available, 1× output.
+- [ ] Verify a muted swan when disconnected, the signal arc while connecting,
+  and a high-contrast swan after connection. Check disconnect and reconnect.
+- [ ] Check the SwanBar accessibility label and current connection status
+  with VoiceOver.
