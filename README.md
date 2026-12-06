@@ -93,9 +93,15 @@ After merging, run the **Release** workflow on `main` and select the version bum
 The workflow builds the exact dispatch commit, signs the OTA manifest, and forwards
 the verified DMG, OTA, and engine assets to a separate job that creates a GitHub
 draft with generated release notes. Review the full target SHA and asset set before
-publishing the draft. Publication remains manual. If uploading to the draft fails,
-inspect the draft and the build artifact before retrying. The workflow refuses to
-overwrite an existing draft, release, or tag.
+publishing the draft. Publication remains manual. The workflow starts the draft with an **UNVERIFIED – DO NOT PUBLISH** title and
+removes that warning only after verifying the SHA and every remote asset digest.
+If preparation fails, use the workflow log's draft URL and release ID to locate
+the exact draft. Confirm its warning title, tag, and target SHA. Leave it
+unpublished and preserve the run logs for investigation. The repository owner
+may delete only that failed draft after confirming the ID and authorizing its
+deletion, then rerun the workflow. Leave every existing release and tag intact.
+The workflow refuses to overwrite an existing draft, release, or tag.
+
 
 The release build is ad-hoc signed and not notarized, so macOS blocks
 it on first launch. Allow it under System Settings → Privacy & Security → **Open Anyway**,

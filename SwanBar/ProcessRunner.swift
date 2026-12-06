@@ -42,7 +42,7 @@ public nonisolated enum ProcessRunner {
     /// the app's or the helper's memory without bound.
     public static let defaultOutputLimit = 4 << 20
 
-    public static func run(_ executablePath: String, _ arguments: [String], timeout: TimeInterval = 30, environment: [String: String]? = nil, outputLimit: Int = defaultOutputLimit, cancellation: (@Sendable () -> Bool)? = nil) throws -> ProcessResult {
+    public static func run(_ executablePath: String, _ arguments: [String], timeout: TimeInterval = 30, environment: [String: String]? = nil, outputLimit: Int = defaultOutputLimit, cancellation: (@Sendable () -> Bool)? = nil, terminationGrace: TimeInterval = 2) throws -> ProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -71,12 +71,12 @@ public nonisolated enum ProcessRunner {
 
         if !finished {
             process.terminate()
-            if exited.wait(timeout: .now() + 2) == .timedOut {
+            if exited.wait(timeout: .now() + terminationGrace) == .timedOut {
                 kill(process.processIdentifier, SIGKILL)
-                _ = exited.wait(timeout: .now() + 2)
+                _ = exited.wait(timeout: .now() + terminationGrace)
             }
-            stdout.finish(waitingUpTo: 1)
-            stderr.finish(waitingUpTo: 1)
+            stdout.finish(waitingUpTo: min(1, terminationGrace))
+            stderr.finish(waitingUpTo: min(1, terminationGrace))
             if cancellation?() == true { throw CancellationError() }
             throw ProcessRunnerError.timedOut(command: commandName(executablePath, arguments), seconds: Int(timeout))
         }

@@ -44,6 +44,29 @@ final class VPNDiagnosticsTests: XCTestCase {
         XCTAssertEqual(VPNDiagnostics.curlFailure(60), "TLS verification or negotiation failed")
     }
 
+    func testQuickDeadlineRetainsCompletedEvidence() async throws {
+        var clock = ContinuousClock.now
+        var budgets: [TimeInterval] = []
+        let internet = try XCTUnwrap(URL(string: "https://example.invalid"))
+        let report = try await VPNDiagnostics.run(gateway: "192.0.2.1", hostname: "", connected: false,
+                                                  internet: internet, now: { clock }) { _, _, timeout in
+            budgets.append(timeout)
+            switch budgets.count {
+            case 1: return ProcessResult(exitCode: 0, stdout: "gateway: 192.0.2.1", stderr: "")
+            case 2:
+                clock = clock.advanced(by: .seconds(12))
+                return ProcessResult(exitCode: 0, stdout: "64 bytes time=4.0 ms", stderr: "")
+            default:
+                clock = clock.advanced(by: .seconds(3))
+                return nil
+            }
+        }
+        XCTAssertEqual(budgets, [3, 4, 3])
+        XCTAssertEqual(report.localGatewayMilliseconds, 4)
+        XCTAssertEqual(report.durationSeconds, 15)
+        XCTAssertTrue(report.checks.contains { $0.outcome.contains("Internet HTTPS timed out") })
+    }
+
     func testExportUsesMeasurementAndUnverifiedRoute() throws {
         var report = DiagnosticReport(connected: true)
         report.downloadMbps = 12

@@ -80,80 +80,105 @@ nonisolated enum VPNDiagnostics {
         return Double(value.seconds) + Double(value.attoseconds) / 1e18
     }
 
-    static func run(gateway: String, hostname: String, connected: Bool, internet: URL?) async throws -> DiagnosticReport {
-        let started = ContinuousClock.now
+    private enum QuickDeadline: Error { case expired(String) }
+
+    static func run(gateway: String, hostname: String, connected: Bool, internet: URL?,
+                    now: () -> ContinuousClock.Instant = { .now },
+                    execute: (String, [String], TimeInterval) async throws -> ProcessResult? = {
+                        try await command($0, $1, seconds: $2)
+                    }) async throws -> DiagnosticReport {
+        let started = now()
+        let deadline = started.advanced(by: .seconds(15))
         var report = DiagnosticReport(connected: connected)
-        let local = try await command("/sbin/route", ["-n", "get", "default"], seconds: 3)
-        if local?.exitCode == 0, let gateway = numericGateway(in: local?.stdout ?? "") {
-            let ping = try await command("/sbin/ping", ["-n", "-c", "2", gateway], seconds: 4)
-            report.localGatewayMilliseconds = pingMetrics(ping?.stdout ?? "").latency
-            report.checks.append(.init(name: "Local gateway ICMP", outcome: report.localGatewayMilliseconds == nil
-                ? "No reply observed. ICMP may be filtered." : "Reply received"))
-        } else {
-            report.checks.append(.init(name: "Local network", outcome: "No IPv4 next hop confirmed"))
-        }
-        if let internet {
-            let check = try await probeHTTPS(internet)
-            report.internetMilliseconds = check.total
-            report.checks.append(.init(name: "Internet HTTPS", outcome: check.outcome))
-        } else {
-            report.checks.append(.init(name: "Internet HTTPS", outcome: "Skipped. No endpoint configured."))
-        }
-        if let gateway = target(gateway) {
-            let ipv6 = gateway.contains(":")
-            let ping = try await command(ipv6 ? "/sbin/ping6" : "/sbin/ping",
-                                         ["-n", "-c", "4", gateway], seconds: 6)
-            let metrics = pingMetrics(ping?.stdout ?? "")
-            report.latency = metrics.latency
-            report.loss = metrics.loss
-            report.jitter = metrics.jitter
-            report.checks.append(.init(name: "Gateway ICMP", outcome: metrics.latency == nil
-                ? "No reply observed. ICMP may be filtered." : "Reply received in a four-request sample"))
-            let route = try await command("/sbin/route", ["-n", "get", ipv6 ? "-inet6" : "-inet", gateway], seconds: 3)
-            report.checks.append(.init(name: "Gateway route", outcome: route?.exitCode == 0
-                ? "Route found. IPsec traversal unverified." : "No route confirmed"))
-        } else {
-            report.checks.append(.init(name: "VPN gateway", outcome: "No supported gateway configured"))
-        }
-
-        if connected, let hostname = target(hostname) {
-            let start = ContinuousClock.now
-            let lookup = try await command("/usr/bin/dscacheutil", ["-q", "host", "-a", "name", hostname], seconds: 4)
-            let resolved = lookup?.exitCode == 0 && lookup?.stdout.split(separator: "\n").contains(where: {
-                $0.hasPrefix("ip_address:") || $0.hasPrefix("ipv6_address:")
-            }) == true
-            report.checks.append(.init(name: "Internal DNS", outcome: resolved ? "Address resolved" : "No address confirmed"))
-            if resolved {
-                report.dnsMilliseconds = elapsed(since: start) * 1_000
-                let tcp = try await command("/usr/bin/nc", ["-z", "-G", "3", hostname, "443"], seconds: 4)
-                let tcpOutcome: String
-                if tcp?.exitCode == 0 {
-                    tcpOutcome = "Connected to TCP 443"
-                } else if tcp?.stderr.contains("Connection refused") == true {
-                    tcpOutcome = "Connection refused"
-                } else if tcp?.stderr.contains("No route to host") == true {
-                    tcpOutcome = "Host unreachable"
-                } else {
-                    tcpOutcome = "Connection timed out or unavailable"
-                }
-                report.checks.append(.init(name: "Internal TCP", outcome: tcpOutcome))
-
-                var endpoint = URLComponents()
-                endpoint.scheme = "https"
-                endpoint.host = hostname
-                if let url = endpoint.url {
-                    let service = try await probeHTTPS(url)
-                    report.serviceMilliseconds = service.total
-                    report.serviceTCPMilliseconds = service.tcp
-                    report.serviceTLSMilliseconds = service.tls
-                    report.serviceFirstByteMilliseconds = service.firstByte
-                    report.checks.append(.init(name: "Internal HTTPS", outcome: service.outcome))
-                }
+        func probe(_ name: String, _ path: String, _ arguments: [String], seconds: TimeInterval) async throws -> ProcessResult? {
+            try Task.checkCancellation()
+            let remaining = now().duration(to: deadline).components
+            let budget = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+            guard budget > 0 else { throw QuickDeadline.expired("Skipped \(name) and remaining checks.") }
+            let result = try await execute(path, arguments, min(seconds, budget))
+            try Task.checkCancellation()
+            if result == nil && now() >= deadline {
+                throw QuickDeadline.expired("\(name) timed out. Remaining checks were skipped.")
             }
-        } else {
-            report.checks.append(.init(name: "Internal DNS", outcome: "Skipped. Requires VPN and a configured hostname."))
+            return result
         }
-        report.durationSeconds = elapsed(since: started)
+
+        do {
+            let local = try await probe("local route", "/sbin/route", ["-n", "get", "default"], seconds: 3)
+            if local?.exitCode == 0, let gateway = numericGateway(in: local?.stdout ?? "") {
+                let ping = try await probe("local gateway ICMP", "/sbin/ping", ["-n", "-c", "2", gateway], seconds: 4)
+                report.localGatewayMilliseconds = pingMetrics(ping?.stdout ?? "").latency
+                report.checks.append(.init(name: "Local gateway ICMP", outcome: report.localGatewayMilliseconds == nil
+                    ? "No reply observed. ICMP may be filtered." : "Reply received"))
+            } else {
+                report.checks.append(.init(name: "Local network", outcome: "No IPv4 next hop confirmed"))
+            }
+            if let internet {
+                let check = try await probeHTTPS(internet) { try await probe("Internet HTTPS", $0, $1, seconds: $2) }
+                report.internetMilliseconds = check.total
+                report.checks.append(.init(name: "Internet HTTPS", outcome: check.outcome))
+            } else {
+                report.checks.append(.init(name: "Internet HTTPS", outcome: "Skipped. No endpoint configured."))
+            }
+            if let gateway = target(gateway) {
+                let ipv6 = gateway.contains(":")
+                let ping = try await probe("gateway ICMP", ipv6 ? "/sbin/ping6" : "/sbin/ping",
+                                             ["-n", "-c", "4", gateway], seconds: 6)
+                let metrics = pingMetrics(ping?.stdout ?? "")
+                report.latency = metrics.latency
+                report.loss = metrics.loss
+                report.jitter = metrics.jitter
+                report.checks.append(.init(name: "Gateway ICMP", outcome: metrics.latency == nil
+                    ? "No reply observed. ICMP may be filtered." : "Reply received in a four-request sample"))
+                let route = try await probe("gateway route", "/sbin/route", ["-n", "get", ipv6 ? "-inet6" : "-inet", gateway], seconds: 3)
+                report.checks.append(.init(name: "Gateway route", outcome: route?.exitCode == 0
+                    ? "Route found. IPsec traversal unverified." : "No route confirmed"))
+            } else {
+                report.checks.append(.init(name: "VPN gateway", outcome: "No supported gateway configured"))
+            }
+
+            if connected, let hostname = target(hostname) {
+                let start = ContinuousClock.now
+                let lookup = try await probe("internal DNS", "/usr/bin/dscacheutil", ["-q", "host", "-a", "name", hostname], seconds: 4)
+                let resolved = lookup?.exitCode == 0 && lookup?.stdout.split(separator: "\n").contains(where: {
+                    $0.hasPrefix("ip_address:") || $0.hasPrefix("ipv6_address:")
+                }) == true
+                report.checks.append(.init(name: "Internal DNS", outcome: resolved ? "Address resolved" : "No address confirmed"))
+                if resolved {
+                    report.dnsMilliseconds = elapsed(since: start) * 1_000
+                    let tcp = try await probe("internal TCP", "/usr/bin/nc", ["-z", "-G", "3", hostname, "443"], seconds: 4)
+                    let tcpOutcome: String
+                    if tcp?.exitCode == 0 {
+                        tcpOutcome = "Connected to TCP 443"
+                    } else if tcp?.stderr.contains("Connection refused") == true {
+                        tcpOutcome = "Connection refused"
+                    } else if tcp?.stderr.contains("No route to host") == true {
+                        tcpOutcome = "Host unreachable"
+                    } else {
+                        tcpOutcome = "Connection timed out or unavailable"
+                    }
+                    report.checks.append(.init(name: "Internal TCP", outcome: tcpOutcome))
+
+                    var endpoint = URLComponents()
+                    endpoint.scheme = "https"
+                    endpoint.host = hostname
+                    if let url = endpoint.url {
+                        let service = try await probeHTTPS(url) { try await probe("internal HTTPS", $0, $1, seconds: $2) }
+                        report.serviceMilliseconds = service.total
+                        report.serviceTCPMilliseconds = service.tcp
+                        report.serviceTLSMilliseconds = service.tls
+                        report.serviceFirstByteMilliseconds = service.firstByte
+                        report.checks.append(.init(name: "Internal HTTPS", outcome: service.outcome))
+                    }
+                }
+            } else {
+                report.checks.append(.init(name: "Internal DNS", outcome: "Skipped. Requires VPN and a configured hostname."))
+            }
+        } catch QuickDeadline.expired(let status) {
+            report.checks.append(.init(name: "Quick test deadline", outcome: status))
+        }
+        let duration = started.duration(to: now()).components
+        report.durationSeconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
         if let loss = report.loss, loss > 0 {
             report.checks.append(.init(name: "Observation", outcome: "The gateway missed ICMP replies. Compare an authorized HTTPS probe for application reachability."))
         } else if report.latency == nil {
@@ -180,11 +205,12 @@ nonisolated enum VPNDiagnostics {
         var total: Double? = nil
     }
 
-    private static func probeHTTPS(_ url: URL) async throws -> HTTPSProbe {
+    private static func probeHTTPS(_ url: URL,
+                                   execute: (String, [String], TimeInterval) async throws -> ProcessResult?) async throws -> HTTPSProbe {
         let format = "%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}"
-        let service = try await command("/usr/bin/curl", curlOptions + [
+        let service = try await execute("/usr/bin/curl", curlOptions + [
             "--head", "--max-time", "6", "--write-out", format, "--url", url.absoluteString,
-        ], seconds: 8)
+        ], 8)
         let fields = service?.stdout.split(separator: " ") ?? []
         guard service?.exitCode == 0, fields.count == 6, let code = Int(fields[0]), (100...599).contains(code) else {
             return HTTPSProbe(outcome: curlFailure(service?.exitCode))
@@ -207,7 +233,7 @@ nonisolated enum VPNDiagnostics {
     }
 
     private static let curlOptions = [
-        "--disable", "--silent", "--proto", "=https", "--noproxy", "*",
+        "--disable", "--globoff", "--silent", "--proto", "=https", "--noproxy", "*",
         "--connect-timeout", "4", "--output", "/dev/null",
     ]
 
@@ -222,11 +248,13 @@ nonisolated enum VPNDiagnostics {
         }
     }
 
-    static func transfer(_ url: URL, upload: Bool, seconds: Int, mebibytes: Int) async throws -> (rate: Double?, bytes: Int?, outcome: String) {
+    static func transfer(_ url: URL, upload: Bool, seconds: Int, mebibytes: Int, temporaryRoot: URL = FileManager.default.temporaryDirectory,
+                         caCertificate: URL? = nil) async throws -> (rate: Double?, bytes: Int?, outcome: String) {
         guard (4...20).contains(seconds), (1...8).contains(mebibytes) else { return (nil, nil, "Unsupported transfer limits") }
         let limit = mebibytes * 1_048_576
         var arguments = curlOptions + ["--fail", "--max-time", String(seconds), "--max-filesize", String(limit)]
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        if let caCertificate { arguments += ["--cacert", caCertificate.path] }
+        let temporary = temporaryRoot.appendingPathComponent(UUID().uuidString)
         var created = false
         defer { if created { try? FileManager.default.removeItem(at: temporary) } }
         if upload {
@@ -257,7 +285,7 @@ nonisolated enum VPNDiagnostics {
         let worker = Task.detached {
             try? ProcessRunner.run(path, arguments, timeout: seconds,
                                    environment: ["LC_ALL": "C"], outputLimit: 8_192,
-                                   cancellation: { Task.isCancelled })
+                                   cancellation: { Task.isCancelled }, terminationGrace: 0.15)
         }
         let result = await withTaskCancellationHandler {
             await worker.value

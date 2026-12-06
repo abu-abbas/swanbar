@@ -150,7 +150,7 @@ struct VPNDiagnosticsView: View {
                 let entry = HistoryEntry(profileID: profileID, test: test, report: result)
                 historyData = try JSONEncoder().encode(Array(([entry] + history).prefix(20)))
                 if test == "Connectivity" {
-                    message = result.latency == nil ? "Finished with partial results." : "Connectivity checks finished."
+                    message = result.latency == nil || result.checks.contains { $0.name == "Quick test deadline" } ? "Finished with partial results." : "Connectivity checks finished."
                 } else {
                     message = result.downloadMbps == nil && result.uploadMbps == nil ? "Measurement unavailable." : "Measurement complete."
                 }

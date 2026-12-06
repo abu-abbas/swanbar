@@ -223,15 +223,36 @@ jobs:
             echo "::error::$tag already has a tag or release. Existing data was left intact."
             exit 1
           fi
-          gh release create "$tag" "${assets[@]}" --target "$COMMIT" --draft --generate-notes --title "SwanBar $tag"
-          release_ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq \
-            ".[] | select(.tag_name == \"$tag\") | .id")"
-          [[ "$release_ids" =~ ^[0-9]+$ ]]
-          release="$(gh api "repos/$GH_REPO/releases/$release_ids")"
-          jq -e --arg sha "$COMMIT" '.draft and .target_commitish == $sha' <<< "$release"
+          pending_title="[UNVERIFIED - DO NOT PUBLISH] SwanBar $tag (run $GITHUB_RUN_ID)"
+          created="$(gh api --method POST "repos/$GH_REPO/releases" \
+            -f tag_name="$tag" -f target_commitish="$COMMIT" -f name="$pending_title" \
+            -F draft=true -F generate_release_notes=true)"
+          release_id="$(jq -er '.id | numbers' <<< "$created")"
+          draft_url="$(jq -er '.html_url | strings' <<< "$created")"
+          echo "Unverified draft: $draft_url (release ID $release_id)"
+          trap 'echo "::error::Review the draft at $draft_url (release ID $release_id). Do not publish it. See the release recovery procedure in README.md."' ERR
+          jq -e --arg sha "$COMMIT" --arg title "$pending_title" --arg tag "$tag" \
+            '.draft and .target_commitish == $sha and .name == $title and .tag_name == $tag' <<< "$created"
+          # Upload to the saved draft's exact ID. Never overwrite an asset or resolve
+          # a draft by tag again after create.
+          upload_base="$(jq -er '.upload_url | split("{")[0]' <<< "$created")"
+          [[ "$upload_base" == "https://uploads.github.com/repos/$GH_REPO/releases/$release_id/assets" ]]
+          for asset in "${assets[@]}"; do
+            [[ "$asset" =~ ^[A-Za-z0-9._-]+$ ]]
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+              curl --disable --fail-with-body --silent --show-error --proto '=https' \
+                --header @- --header 'Content-Type: application/octet-stream' \
+                --data-binary "@$asset" "$upload_base?name=$asset" >/dev/null
+          done
+          release="$(gh api "repos/$GH_REPO/releases/$release_id")"
+          jq -e --arg sha "$COMMIT" --arg title "$pending_title" \
+            '.draft and .target_commitish == $sha and .name == $title' <<< "$release"
           expected_assets="$(awk '{print $2 "\tsha256:" $1}' release-inventory.sha256 | LC_ALL=C sort)"
           uploaded_assets="$(jq -r '.assets[] | select(.state == "uploaded") | [.name,.digest] | @tsv' <<< "$release" | LC_ALL=C sort)"
           if [[ "$uploaded_assets" != "$expected_assets" ]]; then
-            echo "::error::The draft asset inventory differs from the verified build. Inspect the draft before publishing."
-            exit 1
+            echo "::error::The uploaded asset inventory differs from the verified build."
+            false
           fi
+          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -f name="SwanBar $tag" \
+            --jq '.draft' | grep -Fx true
+          trap - ERR
