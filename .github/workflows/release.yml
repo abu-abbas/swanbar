@@ -302,7 +302,44 @@ jobs:
             false
           fi
           verify_tag
-          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -f name="SwanBar $tag" |
-            jq -e --arg tag "$tag" --arg sha "$COMMIT" --arg title "SwanBar $tag" \
-              '.draft and .tag_name == $tag and .target_commitish == $sha and .name == $title'
+          release_endpoint="repos/$GH_REPO/releases/$release_id"
+          ready_title="SwanBar $tag"
+          matches_draft() {
+            jq -e --argjson id "$release_id" --arg tag "$tag" --arg sha "$COMMIT" --arg title "$1" \
+              '.id == $id and .draft == true and .tag_name == $tag and .target_commitish == $sha and .name == $title' >/dev/null
+          }
+          finalize_draft() {
+            local response persisted
+            # GitHub can persist an untagged-* association on a title-only PATCH
+            # even when the semantic version tag already exists.
+            response="$(gh api --method PATCH "$release_endpoint" \
+              -f name="$ready_title" -f tag_name="$tag" -f target_commitish="$COMMIT")" &&
+              matches_draft "$ready_title" <<< "$response" &&
+              persisted="$(gh api "$release_endpoint")" &&
+              matches_draft "$ready_title" <<< "$persisted" &&
+              verify_tag
+          }
+          restore_warning() {
+            local current persisted
+            # Only touch the exact draft we created, and leave a published release alone.
+            current="$(gh api "$release_endpoint")" &&
+              jq -e --argjson id "$release_id" '.id == $id and .draft == true' <<< "$current" >/dev/null || return 1
+            if jq -e --arg title "$pending_title" '.name == $title' <<< "$current" >/dev/null; then
+              return 0
+            fi
+            gh api --method PATCH "$release_endpoint" \
+              -f name="$pending_title" -f tag_name="$tag" -f target_commitish="$COMMIT" >/dev/null &&
+              persisted="$(gh api "$release_endpoint")" &&
+              jq -e --argjson id "$release_id" --arg title "$pending_title" \
+                '.id == $id and .draft == true and .name == $title' <<< "$persisted" >/dev/null
+          }
+          if ! finalize_draft; then
+            if restore_warning; then
+              echo "::error::Finalization failed. The DO NOT PUBLISH warning is present on release ID $release_id."
+            else
+              echo "::error::Finalization failed and the warning could not be confirmed on release ID $release_id."
+            fi
+            echo "::error::Do not publish $draft_url. Inspect this release by ID before attempting recovery."
+            exit 1
+          fi
           trap - ERR

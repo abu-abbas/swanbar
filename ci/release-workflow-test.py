@@ -79,9 +79,24 @@ def test(scenario):
                                          upload_url="https://uploads.github.com/repos/example/test/releases/17/assets{?name}")
                     print(json.dumps(state["draft"]))
                 elif endpoint.endswith("/releases/17") and method == "PATCH":
-                    assert list(fields) == ["name"], "Verification may only change the draft title"
+                    assert set(fields) <= {"name", "tag_name", "target_commitish"}
+                    assert state["draft"]["draft"], "Never edit a published release"
                     state["draft"]["name"] = fields["name"]
-                    print(json.dumps(state["draft"]))
+                    # Model Release #5: a title-only edit can drop the draft's tag.
+                    state["draft"]["tag_name"] = fields.get("tag_name", "untagged-fixture")
+                    state["draft"]["target_commitish"] = fields.get("target_commitish", sha)
+                    response = dict(state["draft"])
+                    if fields["name"] == "SwanBar " + tag:
+                        if scenario in {"bad-response", "bad-persisted", "lost-response", "published"}:
+                            state["draft"]["tag_name"] = "untagged-fixture"
+                        if scenario == "bad-response":
+                            response = dict(state["draft"])
+                        if scenario == "lost-response":
+                            state_file.write_text(json.dumps(state))
+                            sys.exit(1)
+                        if scenario == "published":
+                            state["draft"]["draft"] = False
+                    print(json.dumps(response))
                 else:
                     sys.exit(2)
             elif "/git/ref/tags/" in args[1]:
@@ -126,8 +141,14 @@ def test(scenario):
         if ready:
             assert state["ref"] == commit and draft["draft"] and draft["tag_name"] == tag
             assert draft["name"] == f"SwanBar {tag}" and len(state["assets"]) == 10
-        elif scenario in {"untagged", "partial", "digest"}:
+        elif scenario in {"untagged", "partial", "digest", "bad-response", "bad-persisted", "lost-response"}:
             assert draft["draft"] and draft["name"].startswith("[UNVERIFIED - DO NOT PUBLISH]")
+            if scenario in {"bad-response", "bad-persisted", "lost-response"}:
+                assert "warning is present" in result.stdout
+                assert draft["tag_name"] == tag
+        elif scenario == "published":
+            assert not draft["draft"]
+            assert "warning could not be confirmed" in result.stdout
         else:
             assert draft is None
         if scenario == "conflicting-resume":
@@ -139,5 +160,6 @@ def test(scenario):
 
 if __name__ == "__main__":
     for case in ("success", "manifest", "untagged", "conflicting-resume", "duplicate",
-                 "partial", "digest", "interrupted", "orphan-resume"):
+                 "partial", "digest", "interrupted", "orphan-resume", "bad-response", "bad-persisted",
+                 "lost-response", "published"):
         test(case)
