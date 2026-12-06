@@ -143,6 +143,7 @@ final class VPNViewModel {
     func selectProfile(_ id: String) {
         guard state == .disconnected, !reconcilingSession, !otaInstallationInProgress, profiles.contains(where: { $0.id == id }) else { return }
         activeProfileID = id
+        if credentialAccessMessage != nil { lastErrorMessage = nil }
         credentialAccessMessage = nil
         persistProfiles()
     }

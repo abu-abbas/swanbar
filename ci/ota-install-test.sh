@@ -113,6 +113,29 @@ if [ "$scenario" = legacy ]; then
   test "$(baseline)" = 100
   cmp "$legacy_app/Contents/MacOS/SwanBar" "$app_bin"
   cmp "$legacy_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  mkdir "$work/legacy-failure"
+  stage_app "$work/legacy-failure/SwanBar.app" 1.2.3 101
+  printf '%s\n' 'import Darwin' 'exit(1)' > "$work/legacy-fail.swift"
+  xcrun swiftc "$work/legacy-fail.swift" -o "$work/legacy-failure/SwanBar.app/Contents/MacOS/SwanBar"
+  codesign --force --sign - --options runtime "$work/legacy-failure/SwanBar.app"
+  release "$work/legacy-failure/SwanBar.app" 1.2.3 101 "$work/legacy-failed-request"
+  open -n -a "$installed" --args "--ota-ci-request=$work/legacy-failed-request"
+  for i in {1..240}; do
+    if [ -s "$work/legacy-failed-request/legacy-result" ]; then break; fi
+    sleep 0.5
+  done
+  grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"
+  test "$(baseline)" = 100
+  cmp "$legacy_app/Contents/MacOS/SwanBar" "$app_bin"
+  cmp "$legacy_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  test "$(readlink "$engine_root/current")" = "versions/$alternate_id"
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  for i in {1..60}; do
+    if ! pgrep -x SwanBar >/dev/null; then break; fi
+    sleep 0.25
+  done
+  ! pgrep -x SwanBar >/dev/null
+  echo "The legacy coordinator restored the exact v1.2.2 app, helper and engine after failed startup."
   release "$new_app" 1.2.3 101 "$work/request"
 
   # The app drives the legacy installer and terminates itself after its call
@@ -139,6 +162,7 @@ if [ "$scenario" = legacy ]; then
   test "$running" != "$predecessor"
   lsof -a -p "$running" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null
   open -n -a "$installed"
+  sleep 1
   for i in {1..60}; do
     if [ "$(pgrep -x SwanBar || true)" = "$running" ]; then break; fi
     sleep 0.25
