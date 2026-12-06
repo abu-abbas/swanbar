@@ -45,7 +45,7 @@ jobs:
           } | shasum -a 256 | cut -d ' ' -f 1)"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Run unit tests
-        run: swift test
+        run: bash ci/ota-test-fixture.sh swift test
       - name: Validate release workflow recovery with mock GitHub state
         run: python3 ci/release-workflow-test.py
       - name: Check shell scripts

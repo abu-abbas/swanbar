@@ -131,7 +131,7 @@ The shared core (config renderer, secret files, process runner, split DNS, insta
 checks, the Homebrew migration checks) has unit tests that run without Xcode's app target:
 
 ```sh
-swift test
+bash ci/ota-test-fixture.sh swift test
 ```
 
 ## Usage

@@ -5,63 +5,18 @@ import XCTest
 
 final class OTADownloadTests: XCTestCase {
     func testProductionDownloaderAgainstLoopbackHTTPS() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: root) }
+        guard let directory = ProcessInfo.processInfo.environment["SWANBAR_OTA_TEST_FIXTURE"] else {
+            throw XCTSkip("Use bash ci/ota-test-fixture.sh swift test to supply a loopback HTTPS fixture")
+        }
+        let root = URL(fileURLWithPath: directory, isDirectory: true)
         let staging = root.appendingPathComponent("staging")
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: staging) }
         let bytes = Data(repeating: 0x61, count: 6_025_882)
         try bytes.write(to: root.appendingPathComponent("update.zip"))
         let release = try authenticatedRelease(bytes)
-        let cert = root.appendingPathComponent("cert.pem")
-        let key = root.appendingPathComponent("key.pem")
-        let der = root.appendingPathComponent("cert.der")
-        let config = root.appendingPathComponent("tls.cnf")
-        try """
-        [req]
-        distinguished_name = subject
-        x509_extensions = tls
-        prompt = no
-        [subject]
-        CN = localhost
-        [tls]
-        subjectAltName = IP:127.0.0.1
-        basicConstraints = critical, CA:TRUE
-        """.write(to: config, atomically: true, encoding: .utf8)
-        try ProcessRunner.runChecked("/usr/bin/openssl", [
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", config.path,
-            "-keyout", key.path, "-out", cert.path,
-        ])
-        try ProcessRunner.runChecked("/usr/bin/openssl", ["x509", "-in", cert.path, "-outform", "DER", "-out", der.path])
-        let anchor = try Data(contentsOf: der)
-        let portFile = root.appendingPathComponent("port")
-        let server = Process()
-        server.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        server.arguments = ["python3", repo.appendingPathComponent("ci/ota-http-fixture.py").path,
-                            root.path, portFile.path, cert.path, key.path]
-        server.standardOutput = FileHandle.nullDevice
-        let serverErrors = root.appendingPathComponent("server-stderr")
-        XCTAssertTrue(FileManager.default.createFile(atPath: serverErrors.path, contents: nil))
-        let errorOutput = try FileHandle(forWritingTo: serverErrors)
-        defer { try? errorOutput.close() }
-        server.standardError = errorOutput
-        try server.run()
-        defer {
-            if server.isRunning { server.terminate() }
-            server.waitUntilExit()
-        }
-        var readyPort: Int?
-        for _ in 0..<100 {
-            if let text = try? String(contentsOf: portFile, encoding: .utf8), let port = Int(text) {
-                readyPort = port
-                break
-            }
-            if !server.isRunning { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        let port = try XCTUnwrap(readyPort, (try? String(contentsOf: serverErrors, encoding: .utf8)) ?? "No fixture port")
+        let anchor = try Data(contentsOf: root.appendingPathComponent("cert.der"))
+        let port = try XCTUnwrap(Int(String(contentsOf: root.appendingPathComponent("port"), encoding: .utf8)))
         func fetch(_ path: String, budget: Double = 10, idle: Double = 2, trusted: Bool = true,
                    progress: @Sendable @escaping (OTADownload.Progress) -> Void = { _ in }) async throws -> FileHandle {
             let url = try XCTUnwrap(URL(string: "https://127.0.0.1:\(port)\(path)"))
