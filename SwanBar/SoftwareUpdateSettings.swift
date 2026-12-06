@@ -152,7 +152,9 @@ struct SoftwareUpdateSettings: View {
             } catch OTARelease.VerificationError.invalidSignature, OTARelease.VerificationError.invalidMetadata {
                 status = "The update metadata could not be verified."
             } catch OTADownload.DownloadError.incompleteRelease {
-                status = "The latest release is missing its update signature."
+                status = "The latest release is missing its signed update metadata."
+            } catch OTADownload.DownloadError.noPublishedRelease {
+                status = "No published updates are available."
             } catch OTADownload.DownloadError.missingReleaseAsset {
                 status = "An update file is missing from GitHub Releases."
             } catch OTAReleaseTrust.TrustError.productionKeyUnavailable {

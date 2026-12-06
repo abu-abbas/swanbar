@@ -98,7 +98,12 @@ stop_fixture_app() {
 # Use a distinct, valid icon representation for the predecessor and the failed
 # candidates so restoration cannot pass merely because fixture assets matched.
 fixture_icon="$work/alternate.icns"
-sips -s format icns SwanBar/Assets.xcassets/AppIcon.appiconset/dark_icon_512x512@2x.png --out "$fixture_icon"
+mkdir "$work/alternate.iconset"
+for rendition in SwanBar/Assets.xcassets/AppIcon.appiconset/dark_icon_*.png; do
+  filename="${rendition##*/}"
+  cp "$rendition" "$work/alternate.iconset/${filename#dark_}"
+done
+iconutil -c icns "$work/alternate.iconset" -o "$fixture_icon"
 replace_fixture_icon() {
   local bundle="$1"
   cp "$fixture_icon" "$bundle/Contents/Resources/AppIcon.icns"

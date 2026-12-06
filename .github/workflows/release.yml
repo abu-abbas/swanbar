@@ -224,5 +224,14 @@ jobs:
             exit 1
           fi
           gh release create "$tag" "${assets[@]}" --target "$COMMIT" --draft --generate-notes --title "SwanBar $tag"
-          gh release view "$tag" --json isDraft,targetCommitish,assets \
-            --jq "select(.isDraft and .targetCommitish == \"$COMMIT\" and (.assets | length) == ${#assets[@]}) | .isDraft" | grep -Fx true
+          release_ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq \
+            ".[] | select(.tag_name == \"$tag\") | .id")"
+          [[ "$release_ids" =~ ^[0-9]+$ ]]
+          release="$(gh api "repos/$GH_REPO/releases/$release_ids")"
+          jq -e --arg sha "$COMMIT" '.draft and .target_commitish == $sha' <<< "$release"
+          expected_assets="$(awk '{print $2 "\tsha256:" $1}' release-inventory.sha256 | LC_ALL=C sort)"
+          uploaded_assets="$(jq -r '.assets[] | select(.state == "uploaded") | [.name,.digest] | @tsv' <<< "$release" | LC_ALL=C sort)"
+          if [[ "$uploaded_assets" != "$expected_assets" ]]; then
+            echo "::error::The draft asset inventory differs from the verified build. Inspect the draft before publishing."
+            exit 1
+          fi
