@@ -123,6 +123,9 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
                 try OTAReplacement.confirmStartup(id)
                 reply(nil)
             } catch {
+                // This stays in the authenticated reply. The public log carries
+                // a fixed stage and does not include paths or installer output.
+                NSLog("SwanBar OTA: startup check failed.")
                 reply("\(error)")
             }
         }

@@ -44,17 +44,32 @@ private final class AppLifecycle {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let predecessors = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
             .filter { $0.processIdentifier != ownPID }
+        let logger = Logger(subsystem: identifier, category: "OTAStartup")
         do {
             if let id {
-                guard Bundle.main.bundleURL.path == PrivilegedPaths.installedApp,
-                      EngineSetup.state() == .ready else { throw CocoaError(.fileReadNoPermission) }
-                try await HelperClient.shared.confirmOTAStartup(id)
+                let path = Bundle.main.bundleURL.resolvingSymlinksInPath()
+                let installedPath = URL(fileURLWithPath: PrivilegedPaths.installedApp).resolvingSymlinksInPath()
+                // LaunchServices can start the authenticated app from a
+                // translocated read-only image. Path alone does not authenticate
+                // it: the helper still requires the installed CDHash and nonce.
+                guard path.path == installedPath.path ||
+                        (path.pathComponents.contains("AppTranslocation") && path.lastPathComponent == installedPath.lastPathComponent) else {
+                    logger.error("OTA candidate launched outside Applications or App Translocation.")
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                do {
+                    try await HelperClient.shared.confirmOTAStartup(id)
+                } catch {
+                    logger.error("The trusted helper rejected startup confirmation: \(String(describing: error), privacy: .private)")
+                    throw error
+                }
                 HelperClient.shared.release()
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(90))
             while ContinuousClock.now < deadline {
                 if predecessors.allSatisfy(\.isTerminated), try claimUI() {
                     if id != nil, EngineSetup.state() != .ready {
+                        logger.error("OTA component verification failed after handover.")
                         throw CocoaError(.fileReadNoPermission)
                     }
                     completedUpdate = id != nil
@@ -66,8 +81,7 @@ private final class AppLifecycle {
         } catch {
             HelperClient.shared.release()
         }
-        Logger(subsystem: identifier, category: "OTAStartup")
-            .error("SwanBar could not finish the authenticated application handover.")
+        logger.error("SwanBar could not finish the authenticated application handover.")
         NSApp.terminate(nil)
     }
 
