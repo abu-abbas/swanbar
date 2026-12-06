@@ -20,6 +20,7 @@ bounded() {
   python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
 }
 cleanup() {
+  if [ "${fixture_keychain:-}" ]; then security delete-keychain "$fixture_keychain" >/dev/null 2>&1 || true; fi
   if [ "${download_server_pid:-}" ]; then kill "$download_server_pid" 2>/dev/null || true; fi
   if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
   bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
@@ -167,6 +168,22 @@ cat > "$work/profiles.json" <<'JSON'
 {"profiles":[{"id":"ota-fixture","displayName":"OTA fixture","connectionName":"swanbar-fixture","gateway":"192.0.2.1","xauthUsername":"fixture"}],"activeProfileID":"ota-fixture"}
 JSON
 cp "$work/profiles.json" "$profile_directory/profiles.json"
+# An isolated Keychain covers data preservation across actual replacement
+# and rollback. The updated app's login-Keychain ACL remains physical UAT.
+fixture_keychain="$work/ota-test.keychain"
+security create-keychain -p ota-fixture-only "$fixture_keychain"
+security unlock-keychain -p ota-fixture-only "$fixture_keychain"
+for kind in psk xauth-password; do
+  security add-generic-password -s com.swanbar.vpn -a "ota-fixture.$kind" \
+    -w "test-only-$kind" -T /usr/bin/security "$fixture_keychain"
+done
+assert_user_data() {
+  cmp "$work/profiles.json" "$profile_directory/profiles.json"
+  for kind in psk xauth-password; do
+    test "$(security find-generic-password -s com.swanbar.vpn -a "ota-fixture.$kind" \
+      -w "$fixture_keychain")" = "test-only-$kind"
+  done
+}
 # Start the real predecessor before replacement and verify a repeated launch
 # does not create a second lasting GUI process.
 open -a "$installed"
@@ -202,7 +219,7 @@ open -n -a "$installed"
 sleep 1
 test "$(pgrep -x SwanBar)" = "$successor_pid"
 ps -o rss= -p "$successor_pid" | awk '{print "Successor app RSS (KiB): " $1}'
-cmp "$work/profiles.json" "$profile_directory/profiles.json"
+assert_user_data
 test "$(baseline)" = 101
 cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
 test "$(readlink "$engine_root/current")" = "versions/$original_id"
@@ -210,7 +227,7 @@ sudo test ! -e "$engine_root/versions/$alternate_id"
 expected_engine_directory="$(stat -f '%d:%i' "$engine_root/versions/$original_id")"
 expected_engine="$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')"
 assert_restored_engine() {
-  cmp "$work/profiles.json" "$profile_directory/profiles.json"
+  assert_user_data
   cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
   codesign --verify --deep --strict "$installed"
   test "$(stat -f '%d:%i' "$engine_root/versions/$original_id")" = "$expected_engine_directory"
@@ -238,6 +255,14 @@ test_startup() {
   sudo cp -p "$work/trusted-original" "$trusted"
   test "$mismatch_result" = 1
   grep -F "helper was set up for another build" "$work/trusted-mismatch"
+
+  sudo cp -p "$privileged" "$work/helper-original"
+  sudo cp "$source_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  mismatch_result=0
+  "$app_bin" --engine-status > "$work/helper-mismatch" 2>&1 || mismatch_result=$?
+  sudo cp -p "$work/helper-original" "$privileged"
+  test "$mismatch_result" = 1
+  grep -F "different helper" "$work/helper-mismatch"
 
   # The helper can be registered in launchd without answering XPC. A signed
   # candidate with that behavior must never be considered healthy.
@@ -308,7 +333,7 @@ test_startup() {
   kill -KILL "$crashing_pid"
   if ! wait "$second_installer"; then cat "$work/second-install"; exit 1; fi
   test "$(baseline)" = 106
-  cmp "$work/profiles.json" "$profile_directory/profiles.json"
+  assert_user_data
   test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
   test -z "$(sudo find /Library/SwanBar/updates -mindepth 1 -maxdepth 1 -type d -name 'ota-*' -print)"
   test "$(readlink "$engine_root/current")" = "versions/$alternate_id"
