@@ -126,7 +126,9 @@ struct SoftwareUpdateSettings: View {
                 Task { @MainActor in
                     guard task != nil, snapshot == nil else { return }
                     progress = value
-                    status = value.verifying ? "Verifying update…" : "Downloading SwanBar \(candidate.release.version)…"
+                    if value.verifying { status = "Verifying update…" }
+                    else if value.retrying { status = "Retrying download…" }
+                    else { status = "Downloading SwanBar \(candidate.release.version)…" }
                 }
             }
             if Task.isCancelled {
@@ -159,7 +161,12 @@ struct SoftwareUpdateSettings: View {
 
     private func safeErrorDetails(_ error: Error) -> String {
         if let failure = error as? OTADownload.Failure { return failure.description }
-        if error is EngineSetup.InstallError { return "Installation failed. Check Software Update and retry after disconnecting the VPN." }
+        if let installation = error as? EngineSetup.InstallError {
+            switch installation {
+            case .rollbackFailed: return "Recovery is pending. SwanBar kept recovery files. Contact support before retrying."
+            default: return installation.description
+            }
+        }
         let raw = error as NSError
         if raw.domain == NSURLErrorDomain { return "Network error (\(raw.code)). Try checking for updates again." }
         return "The update could not be completed. Try again or use the official GitHub release."
@@ -187,6 +194,21 @@ struct SoftwareUpdateSettings: View {
                 status = "An update file is missing from GitHub Releases."
             } catch OTAReleaseTrust.TrustError.productionKeyUnavailable {
                 status = "This build is not configured for software updates."
+            } catch let failure as OTADownload.Failure where !Task.isCancelled {
+                switch failure.code {
+                case "network--1001", "deadline": status = "The download timed out. Try again."
+                case "network--1009": status = "Network unavailable. Check your internet connection."
+                case "network--1200", "network--1201", "network--1202", "network--1203", "network--1204":
+                    status = "The update server’s TLS connection could not be verified."
+                case "redirect-policy": status = "The update server redirected to a prohibited destination."
+                case "size-mismatch": status = "The download did not match the signed size."
+                case "size-limit": status = "The download exceeded the signed size."
+                case "hash-mismatch": status = "The download failed SHA-256 verification."
+                case "http-response" where failure.status == 404: status = "The signed update asset is missing from GitHub."
+                case "http-response": status = "The update server returned an unexpected HTTP response."
+                default: status = "The update download could not finish."
+                }
+                details = failure.description
             } catch {
                 if Task.isCancelled {
                     status = "Update check or download cancelled."

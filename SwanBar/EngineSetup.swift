@@ -170,6 +170,9 @@ nonisolated enum EngineSetup {
             + "with prompt \"SwanBar needs permission to install the verified software update.\""
         let result = try ProcessRunner.run("/usr/bin/osascript", ["-e", script], timeout: 900)
         guard result.exitCode == 0 else {
+            if result.combinedOutput.contains("Recovery remains pending:") {
+                throw InstallError.rollbackFailed(result.combinedOutput)
+            }
             throw InstallError.failed(result.combinedOutput)
         }
     }

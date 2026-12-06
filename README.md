@@ -92,15 +92,29 @@ doesn't rerun the tests.
 After merging, run the **Release** workflow on `main` and select the version bump.
 The workflow builds the exact dispatch commit, signs the OTA manifest, and forwards
 the verified DMG, OTA, and engine assets to a separate job that creates a GitHub
-draft with generated release notes. Review the full target SHA and asset set before
-publishing the draft. Publication remains manual. The workflow starts the draft with an **UNVERIFIED – DO NOT PUBLISH** title and
-removes that warning only after verifying the SHA and every remote asset digest.
-If preparation fails, use the workflow log's draft URL and release ID to locate
-the exact draft. Confirm its warning title, tag, and target SHA. Leave it
-unpublished and preserve the run logs for investigation. The repository owner
-may delete only that failed draft after confirming the ID and authorizing its
-deletion, then rerun the workflow. Leave every existing release and tag intact.
-The workflow refuses to overwrite an existing draft, release, or tag.
+draft with generated release notes. The release job first creates a semantic
+version tag at the full build SHA and verifies that the draft and signed
+artifact URL use that tag. It removes **UNVERIFIED – DO NOT PUBLISH** only
+after checking the tag again and comparing every uploaded digest. Publication
+remains a manual owner action.
+
+If a run fails:
+
+1. Use the run log to identify the exact tag, build SHA, and draft ID if one
+   was created. Leave the draft unpublished and preserve the logs.
+2. If a failed draft exists, an owner may delete only that verified draft ID
+   after inspection. Preserve the associated tag when it resolves to the
+   correct build SHA.
+3. If the tag exists at the current `main` SHA and there is no release or
+   draft for it, dispatch the workflow on `main` with that exact `resume_tag`.
+   Recovery rebuilds at the same SHA and creates a new draft. It refuses to
+   move the ref or overwrite any release or asset.
+4. If the tag points elsewhere or `main` has advanced, stop and reconcile
+   with the repository owner. The workflow refuses to bump past an orphaned
+   tag or silently reuse a mismatched ref.
+
+See [OTA hotfix validation](docs/ota-reliability-uat.md) for the production
+download and owner release checks.
 
 
 The release build is ad-hoc signed and not notarized, so macOS blocks

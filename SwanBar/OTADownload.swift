@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 public nonisolated enum OTADownload {
     public enum DownloadError: Error { case rejectedResponse, sizeLimit, missingReleaseAsset, incompleteRelease, noPublishedRelease }
@@ -43,6 +44,7 @@ public nonisolated enum OTADownload {
         public let total: UInt64
         public let bytesPerSecond: Double
         public let verifying: Bool
+        public var retrying = false
     }
 
     public struct Failure: Error, CustomStringConvertible, Sendable {
@@ -71,7 +73,7 @@ public nonisolated enum OTADownload {
     // request and staging file, with no pathname surviving success or failure.
     static func artifact(_ release: OTARelease, from url: URL, allows: @Sendable @escaping (URL) -> Bool,
                          root: URL = FileManager.default.temporaryDirectory,
-                         budget: TimeInterval = 120, idleTimeout: TimeInterval = 25,
+                         budget: TimeInterval = 120, idleTimeout: TimeInterval = 25, trustAnchor: Data? = nil,
                          progress: @Sendable @escaping (Progress) -> Void = { _ in }) async throws -> FileHandle {
         let started = ContinuousClock.now
         let deadline = started.advanced(by: .seconds(budget))
@@ -97,8 +99,13 @@ public nonisolated enum OTADownload {
                 defer { try? handle.close() }
                 progress(Progress(received: 0, total: release.artifactSize, bytesPerSecond: 0, verifying: false))
                 let transfer = ChunkTransfer(url: url, allows: allows, limit: release.artifactSize,
-                                             attempt: attempt, file: handle, progress: progress)
-                try await transfer.run(idle: min(idleTimeout, remaining), resource: remaining)
+                                             attempt: attempt, file: handle, anchor: trustAnchor, progress: progress)
+                do {
+                    try await transfer.run(idle: min(idleTimeout, remaining), resource: remaining)
+                } catch {
+                    try Task.checkCancellation()
+                    throw error
+                }
                 try Task.checkCancellation()
                 progress(Progress(received: release.artifactSize, total: release.artifactSize,
                                   bytesPerSecond: 0, verifying: true))
@@ -119,6 +126,8 @@ public nonisolated enum OTADownload {
                 let delay = Double(attempt)
                 try Task.checkCancellation()
                 guard ContinuousClock.now.advanced(by: .seconds(delay)) < deadline else { throw failure }
+                progress(Progress(received: 0, total: release.artifactSize, bytesPerSecond: 0,
+                                  verifying: false, retrying: true))
                 try await Task.sleep(for: .seconds(delay))
             }
         }
@@ -145,6 +154,7 @@ public nonisolated enum OTADownload {
         private let limit: UInt64
         private let attempt: Int
         private let file: FileHandle
+        private let anchor: Data?
         private let progress: @Sendable (Progress) -> Void
 
         // URLSession dispatches all callbacks onto the serial delegate queue.
@@ -160,13 +170,14 @@ public nonisolated enum OTADownload {
         private(set) var received: UInt64 = 0
 
         init(url: URL, allows: @Sendable @escaping (URL) -> Bool, limit: UInt64, attempt: Int,
-             file: FileHandle, progress: @Sendable @escaping (Progress) -> Void) {
+             file: FileHandle, anchor: Data?, progress: @Sendable @escaping (Progress) -> Void) {
             self.url = url
             self.finalURL = url
             self.allows = allows
             self.limit = limit
             self.attempt = attempt
             self.file = file
+            self.anchor = anchor
             self.progress = progress
         }
 
@@ -206,6 +217,25 @@ public nonisolated enum OTADownload {
             Failure(stage: "Download", code: code, status: status, host: safeHost(finalURL),
                     attempt: attempt, elapsedSeconds: Int(seconds(started.duration(to: .now))),
                     received: received, expected: limit, transient: transient)
+        }
+
+        // The published app always uses the system trust store. The loopback
+        // integration fixture can supply its isolated CA without changing it.
+        func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            guard let anchor, challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                  let trust = challenge.protectionSpace.serverTrust else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            guard let certificate = SecCertificateCreateWithData(nil, anchor as CFData),
+                  SecTrustSetAnchorCertificates(trust, [certificate] as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+                  SecTrustEvaluateWithError(trust, nil) else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            completionHandler(.useCredential, URLCredential(trust: trust))
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
