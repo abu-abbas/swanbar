@@ -161,12 +161,39 @@ xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplic
 "$work/download-fixture" "http://127.0.0.1:$(cat "$work/download-port")/update.zip" "$work/request"
 kill "$download_server_pid"
 download_server_pid=
+# Start the real predecessor before replacement and verify a repeated launch
+# does not create a second lasting GUI process.
+open -a "$installed"
+for i in {1..40}; do
+  predecessor_pid="$(pgrep -x SwanBar || true)"
+  if [[ "$predecessor_pid" =~ ^[0-9]+$ ]]; then break; fi
+  sleep 0.25
+done
+[[ "$predecessor_pid" =~ ^[0-9]+$ ]]
+sleep 1
+open -n -a "$installed"
+sleep 1
+test "$(pgrep -x SwanBar)" = "$predecessor_pid"
 if ! attempt "$work/request"; then
   stat -f '%Sp %N' "$installed" "$installed/Contents/MacOS" "$app_bin"
   sudo /usr/bin/log show --last 3m --style compact \
     --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
   exit 1
 fi
+# The successor must have acknowledged while the predecessor was alive.
+kill -0 "$predecessor_pid"
+# In production the predecessor terminates when its install call returns.
+kill -TERM "$predecessor_pid"
+for i in {1..60}; do
+  successor_pid="$(pgrep -x SwanBar || true)"
+  if [[ "$successor_pid" =~ ^[0-9]+$ ]] && [ "$successor_pid" != "$predecessor_pid" ]; then break; fi
+  sleep 0.25
+done
+[[ "$successor_pid" =~ ^[0-9]+$ ]]
+test "$successor_pid" != "$predecessor_pid"
+open -n -a "$installed"
+sleep 1
+test "$(pgrep -x SwanBar)" = "$successor_pid"
 test "$(baseline)" = 101
 cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
 test "$(readlink "$engine_root/current")" = "versions/$original_id"

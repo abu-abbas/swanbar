@@ -11,8 +11,18 @@ enum VPNSecretKind: String {
     case xauthPassword = "xauth-password"
 }
 
-enum VPNKeychainError: Error {
+enum VPNKeychainError: Error, CustomStringConvertible {
     case unexpectedStatus(OSStatus)
+    case inaccessible
+    case invalidData
+
+    var description: String {
+        switch self {
+        case .unexpectedStatus(let code): return "Keychain operation failed (status \(code))."
+        case .inaccessible: return "SwanBar could not access the saved VPN credentials. Unlock the login Keychain and allow access for SwanBar if macOS asks."
+        case .invalidData: return "A saved VPN credential could not be read."
+        }
+    }
 }
 
 /// Stores PSK / XAuth secrets in the user's login Keychain. Never written to disk in plaintext.
@@ -48,7 +58,7 @@ nonisolated enum VPNKeychainStore {
         }
     }
 
-    static func get(_ profileID: String, kind: VPNSecretKind) -> String? {
+    static func get(_ profileID: String, kind: VPNSecretKind) throws -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -58,8 +68,18 @@ nonisolated enum VPNKeychainStore {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        return try decodeRead(status: status, data: result as? Data)
+    }
+
+    static func decodeRead(status: OSStatus, data: Data?) throws -> String? {
+        switch status {
+        case errSecItemNotFound: return nil
+        case errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled: throw VPNKeychainError.inaccessible
+        case errSecSuccess:
+            guard let data, let value = String(data: data, encoding: .utf8) else { throw VPNKeychainError.invalidData }
+            return value
+        default: throw VPNKeychainError.unexpectedStatus(status)
+        }
     }
 
     /// Removes the PSK and XAuth password stored for a profile. Secrets that were never
@@ -78,7 +98,4 @@ nonisolated enum VPNKeychainStore {
         }
     }
 
-    static func hasSecrets(for profileID: String) -> Bool {
-        get(profileID, kind: .psk) != nil && get(profileID, kind: .xauthPassword) != nil
-    }
 }

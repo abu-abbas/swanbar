@@ -66,6 +66,14 @@ final class VPNViewModel {
     }
     nonisolated static let lookUpPublicIPKey = "lookUpPublicIP"
 
+    var otaInstallationInProgress = false
+    private(set) var sessionRecoveryMessage: String?
+    private(set) var reconcilingSession = true
+
+    var canConnect: Bool {
+        engineState == .ready && !reconcilingSession && sessionRecoveryMessage == nil && !otaInstallationInProgress
+    }
+
     private let maxSamples = 60
     private let controller = StrongSwanController()
     private var pollingTask: Task<Void, Never>?
@@ -92,15 +100,18 @@ final class VPNViewModel {
     /// established SA instead of showing "Disconnected" and initiating a duplicate.
     /// When no tunnel is up, the helper cleans up whatever a quit or crash left behind
     /// (credentials charon still holds, split DNS files) and stops charon.
-    private func adoptExistingTunnel() {
+    func adoptExistingTunnel() {
+        reconcilingSession = true
+        sessionRecoveryMessage = nil
         let profile = activeProfile
         let lookUpPublicIP = lookUpPublicIP
         Task {
+            defer { reconcilingSession = false }
             await refreshEngineState()
             guard engineState == .ready else { return }
             guard await controller.fetchCounters(profile: profile) != nil else {
-                if let problems = await controller.cleanUpStaleState(profile: profile) {
-                    lastErrorMessage = "Couldn't clean up after the last session: \(problems)"
+                if await controller.cleanUpStaleState(profile: profile) != nil {
+                    sessionRecoveryMessage = "SwanBar could not verify or clean up the prior VPN session. Retry recovery before connecting."
                 }
                 return
             }
@@ -320,6 +331,7 @@ final class VPNViewModel {
         let url = URL(fileURLWithPath: "/Applications/SwanBar.app", isDirectory: true)
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
+        configuration.arguments = ["--setup-relaunch"]
         do {
             _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
             NSApp.terminate(nil)
@@ -343,10 +355,7 @@ final class VPNViewModel {
     }
 
     private func connect() {
-        guard engineState == .ready else {
-            lastErrorMessage = "Set up the VPN engine first."
-            return
-        }
+        guard canConnect else { return }
         lastErrorMessage = nil
         connectionDetails = nil
         connectSteps = []

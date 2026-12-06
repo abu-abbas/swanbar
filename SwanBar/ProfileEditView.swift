@@ -182,8 +182,12 @@ struct ProfileEditView: View {
         deadPeerDetectionEnabled = profile.deadPeerDetectionEnabled
         forceUDPEncapsulation = profile.forceUDPEncapsulation
         allowLegacyAlgorithms = profile.allowLegacyAlgorithms
-        psk = VPNKeychainStore.get(profile.id, kind: .psk) ?? ""
-        xauthPassword = VPNKeychainStore.get(profile.id, kind: .xauthPassword) ?? ""
+        do {
+            psk = try VPNKeychainStore.get(profile.id, kind: .psk) ?? ""
+            xauthPassword = try VPNKeychainStore.get(profile.id, kind: .xauthPassword) ?? ""
+        } catch {
+            statusMessage = String(describing: error)
+        }
     }
 
     private func save() {

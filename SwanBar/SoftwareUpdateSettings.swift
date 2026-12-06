@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SoftwareUpdateSettings: View {
     @Environment(VPNViewModel.self) private var vpn
+    @Environment(\.otaHandoverCompleted) private var completedUpdate
     @State private var confirming = false
     @State private var installing = false
     @AppStorage("softwareUpdateAutomaticallyCheck") private var automaticallyCheck = false
@@ -69,7 +70,7 @@ struct SoftwareUpdateSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if let status {
+            if let status = status ?? (completedUpdate ? "Update completed." : nil) {
                 Text(status)
                     .font(.caption)
                     .textSelection(.enabled)
@@ -145,7 +146,9 @@ struct SoftwareUpdateSettings: View {
         installing = true
         run {
             defer { installing = false }
-            status = "Installing and checking the new app…"
+            vpn.otaInstallationInProgress = true
+            defer { vpn.otaInstallationInProgress = false }
+            status = "Installing and confirming startup…"
             let result = await Task.detached {
                 Result { try EngineSetup.installUpdate(candidate, snapshot: snapshot) }
             }.value
@@ -164,7 +167,7 @@ struct SoftwareUpdateSettings: View {
         if let installation = error as? EngineSetup.InstallError {
             switch installation {
             case .rollbackFailed: return "Recovery is pending. SwanBar kept recovery files. Contact support before retrying."
-            default: return installation.description
+            default: return "Installation or relaunch failed. If macOS blocked startup, wait for recovery and reopen SwanBar from Applications. Use Open Anyway only for the expected SwanBar build."
             }
         }
         let raw = error as NSError

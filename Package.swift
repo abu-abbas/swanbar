@@ -20,6 +20,7 @@ let package = Package(
             exclude: ["Assets.xcassets"],
             sources: [
                 "VPNProfile.swift",
+                "VPNKeychainStore.swift",
                 "SwanctlConfigRenderer.swift",
                 "SecretFile.swift",
                 "DiagnosticsLogger.swift",
@@ -35,6 +36,7 @@ let package = Package(
                 "OTAReleaseTrust.swift",
                 "OTADownload.swift",
                 "OTAInstallState.swift",
+                "AppInstanceLease.swift",
                 "OTAWatchdogCleanup.swift",
                 "OTAPrivilegedStaging.swift",
             ]
