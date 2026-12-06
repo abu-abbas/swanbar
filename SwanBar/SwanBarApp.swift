@@ -25,18 +25,43 @@ private final class AppLifecycle {
 
     /// While an update waits for startup confirmation, opening SwanBar from
     /// Applications can reach this running predecessor instead of starting
-    /// the new build. Start the installed build so it can confirm; the
-    /// helper still decides whether it may. Best effort within the window.
-    func handleReopen() {
-        guard viewModel != nil, FileManager.default.fileExists(atPath: Self.recoveryJob),
-              EngineSetup.installedAppIsDifferentBuild() else { return }
+    /// the new build: LaunchServices may only activate or reopen it. Start
+    /// the installed build so it can confirm; the helper still decides
+    /// whether it may. Best effort within the window.
+    @ObservationIgnored private var lastPendingLaunch: ContinuousClock.Instant?
+    @ObservationIgnored private var activationObserver: NSObjectProtocol?
+
+    func handleReopen(_ trigger: String) {
+        let logger = Logger(subsystem: PrivilegedPaths.appBundleIdentifier, category: "OTAStartup")
+        guard FileManager.default.fileExists(atPath: Self.recoveryJob) else { return }
+        logger.notice("Pending update check on \(trigger, privacy: .public).")
+        guard viewModel != nil else { return }
+        guard EngineSetup.installedAppIsDifferentBuild() else {
+            logger.notice("Applications holds this build; nothing to open.")
+            return
+        }
+        // One user action can deliver both activation and reopen.
+        if let lastPendingLaunch, ContinuousClock.now < lastPendingLaunch.advanced(by: .seconds(10)) { return }
+        lastPendingLaunch = .now
+        logger.notice("Opening the pending update from Applications after \(trigger, privacy: .public).")
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
+        configuration.activates = false
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: PrivilegedPaths.installedApp),
                                            configuration: configuration) { _, error in
             guard let error else { return }
             Logger(subsystem: PrivilegedPaths.appBundleIdentifier, category: "OTAStartup")
-                .error("Could not open the pending update from Applications: \(String(describing: error), privacy: .private)")
+                .error("Could not open the pending update from Applications: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// An accessory app is not guaranteed a reopen event, so activation
+    /// (for example by Open Anyway or `open`) is watched as well.
+    private func observeActivation() {
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { AppLifecycle.shared.handleReopen("activation") }
         }
     }
 
@@ -84,6 +109,7 @@ private final class AppLifecycle {
                     viewModel = VPNViewModel()
                 }
             } catch { exit(1) }
+            observeActivation()
         }
     }
 
@@ -134,6 +160,7 @@ private final class AppLifecycle {
                     }
                     completedUpdate = mode.confirmsUpdate
                     viewModel = VPNViewModel()
+                    observeActivation()
                     return
                 }
                 try await Task.sleep(for: .milliseconds(250))
@@ -150,7 +177,7 @@ private final class AppLifecycle {
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        AppLifecycle.shared.handleReopen()
+        AppLifecycle.shared.handleReopen("reopen")
         return true
     }
 }

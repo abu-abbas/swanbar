@@ -129,7 +129,11 @@ if [ "$scenario" = legacy ]; then
     if [ -s "$work/legacy-failed-request/legacy-result" ]; then break; fi
     sleep 0.5
   done
-  grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"
+  if ! grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"; then
+    echo "Unexpected legacy failure result:" >&2
+    cat "$work/legacy-failed-request/legacy-result" >&2 || true
+    exit 1
+  fi
   test "$(baseline)" = 100
   cmp "$legacy_app/Contents/MacOS/SwanBar" "$app_bin"
   cmp "$legacy_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
@@ -153,7 +157,7 @@ if [ "$scenario" = legacy ]; then
   if ! grep -Fx committed "$work/request/legacy-result"; then
     if [ -f "$work/request/legacy-result" ]; then cat "$work/request/legacy-result"; fi
     sudo /usr/bin/log show --last 3m --style compact \
-      --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar"' || true
     exit 1
   fi
   predecessor="$(cat "$work/request/legacy-pid")"
@@ -771,7 +775,7 @@ time.sleep(600)
   if ! wait "$gatekeeper_installer"; then
     cat "$work/gatekeeper-install"
     sudo /usr/bin/log show --last 3m --style compact \
-      --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar"' || true
     exit 1
   fi
   test "$(baseline)" = 108
