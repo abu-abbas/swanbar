@@ -129,6 +129,7 @@ enum OTAReplacement {
               try OTAPrivilegedStaging.readInstalledRelease().build == pending.build else {
             throw HelperFailure("Startup confirmation does not match the pending update.")
         }
+        try verifyComponents(build: pending.build)
         try checkEngine()
         _ = try state.recordHealthy(pending)
     }
@@ -189,6 +190,21 @@ enum OTAReplacement {
         }
         defer { EngineManager.releaseInstallationLock(lease) }
         return try operation()
+    }
+
+    private static func verifyComponents(build: UInt64) throws {
+        let installed = try OTAPrivilegedStaging.readInstalledRelease()
+        let app = URL(fileURLWithPath: PrivilegedPaths.installedApp, isDirectory: true)
+        let expectedEngine = try String(contentsOf: app.appendingPathComponent("Contents/Resources/Install/engine-id"),
+                                        encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundledHelper = app.appendingPathComponent("Contents/Library/LaunchServices/\(PrivilegedPaths.machServiceName)")
+        try EngineManager.verify()
+        guard installed.build == build, EngineManager.engineID() == expectedEngine,
+              try FileManager.default.destinationOfSymbolicLink(atPath: PrivilegedPaths.engineCurrent) == "versions/\(expectedEngine)",
+              try ProcessRunner.run("/usr/bin/cmp", ["-s", bundledHelper.path, PrivilegedPaths.helperExecutable],
+                                    timeout: 10, environment: EngineManager.environment).exitCode == 0 else {
+            throw HelperFailure("The candidate application, helper and engine disagree.")
+        }
     }
 
     private static func checkEngine() throws {
@@ -262,11 +278,13 @@ enum OTAReplacement {
             if let pending, workspace(pending.id) == directory, pending.phase == .committedCleanup {
                 try pruneCommittedEngines(pending)
             }
-            try removeIfPresent(URL(fileURLWithPath: plist))
             try removeIfPresent(directory)
             if let pending, workspace(pending.id) == directory {
                 try state.completeCleanup(pending)
             }
+            // The user-facing process uses this root-owned marker as a barrier.
+            // Keep it until the journal no longer blocks normal helper operations.
+            try removeIfPresent(URL(fileURLWithPath: plist))
         })
     }
 

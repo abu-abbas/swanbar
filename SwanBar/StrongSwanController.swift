@@ -47,8 +47,8 @@ actor StrongSwanController {
     /// charon keeps them in memory until it's stopped on disconnect.
     @discardableResult
     func connect(profile: VPNProfile) async throws -> [String] {
-        guard let psk = VPNKeychainStore.get(profile.id, kind: .psk),
-              let xauthPassword = VPNKeychainStore.get(profile.id, kind: .xauthPassword) else {
+        guard let psk = try VPNKeychainStore.get(profile.id, kind: .psk),
+              let xauthPassword = try VPNKeychainStore.get(profile.id, kind: .xauthPassword) else {
             throw StrongSwanError.missingSecrets
         }
         // Rendered here too so a bad profile is reported before anything starts.

@@ -20,6 +20,14 @@ struct MenuBarView: View {
                     viewModel.showEngineInstallError()
                 }
             }
+            if let credentialProblem = viewModel.credentialAccessMessage {
+                Text(credentialProblem).font(.caption).textSelection(.enabled)
+            }
+            if let recovery = viewModel.sessionRecoveryMessage {
+                Text(recovery).font(.caption).textSelection(.enabled)
+                Button("Retry Session Recovery") { viewModel.adoptExistingTunnel() }
+                    .disabled(viewModel.reconcilingSession || viewModel.otaInstallationInProgress)
+            }
             TrafficGraphView(samples: viewModel.trafficHistory)
                 .frame(height: 80)
             trafficStats
@@ -83,7 +91,7 @@ struct MenuBarView: View {
         }
         .controlSize(.large)
         .disabled(viewModel.state == .connecting || viewModel.state == .disconnecting
-                  || (viewModel.state == .disconnected && viewModel.engineState != .ready))
+                  || (viewModel.state == .disconnected && !viewModel.canConnect))
     }
 
     private var connectionActionTitle: String {
