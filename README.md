@@ -95,8 +95,11 @@ the verified DMG, OTA, and engine assets to a separate job that creates a GitHub
 draft with generated release notes. The release job first creates a semantic
 version tag at the full build SHA and verifies that the draft and signed
 artifact URL use that tag. It removes **UNVERIFIED – DO NOT PUBLISH** only
-after checking the tag again and comparing every uploaded digest. Publication
-remains a manual owner action.
+after checking the tag again and comparing every uploaded digest. The final
+update supplies the tag and target SHA explicitly, then reads the draft back
+by release ID. If final verification fails, the workflow checks or restores
+the warning on that draft and reports when it cannot confirm the warning.
+Publication remains a manual owner action.
 
 If a run fails:
 
