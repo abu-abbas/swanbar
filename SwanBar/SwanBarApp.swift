@@ -32,11 +32,22 @@ struct SwanBarApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("SwanBar", systemImage: viewModel.isConnected ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle") {
+        MenuBarExtra {
             MenuBarView()
                 .environment(viewModel)
+        } label: {
+            SwanMark(muted: viewModel.state == .disconnected, connecting: viewModel.state == .connecting)
+                .frame(width: 25, height: 19)
+                .accessibilityHidden(false)
+                .accessibilityLabel("SwanBar")
+                .accessibilityValue(viewModel.statusText)
         }
         .menuBarExtraStyle(.window)
+
+        Window("VPN Diagnostics", id: "diagnostics") {
+            VPNDiagnosticsView()
+                .environment(viewModel)
+        }
 
         Window("SwanBar Settings", id: "settings") {
             SettingsView()

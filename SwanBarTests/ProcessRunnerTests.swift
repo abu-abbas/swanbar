@@ -31,6 +31,12 @@ final class ProcessRunnerTests: XCTestCase {
         }
     }
 
+    func testCancellationTerminatesBoundedProcess() {
+        XCTAssertThrowsError(try ProcessRunner.run("/bin/sleep", ["10"], timeout: 2, cancellation: { true })) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
     func testRunCheckedThrowsOnFailure() {
         XCTAssertThrowsError(try ProcessRunner.runChecked("/usr/bin/false", []))
     }

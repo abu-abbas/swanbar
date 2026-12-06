@@ -32,12 +32,20 @@ struct ConnectStep: Identifiable, Equatable {
 final class VPNViewModel {
     var profiles: [VPNProfile]
     var activeProfileID: String
-    var state: VPNConnectionState = .disconnected
+    private(set) var connectedSince: Date?
+    var state: VPNConnectionState = .disconnected {
+        didSet {
+            if state == .connected && connectedSince == nil { connectedSince = Date() }
+            if state == .disconnected { connectedSince = nil }
+        }
+    }
     var uploadBytesPerSecond: Double = 0
     var downloadBytesPerSecond: Double = 0
     var trafficHistory: [TrafficSample] = []
     var lastErrorMessage: String?
     var connectSteps: [ConnectStep] = []
+    var softwareUpdateNavigationRequest = UUID()
+    var verifiedUpdate: OTADownload.Candidate?
     var connectionDetails: VPNConnectionDetails?
 
     /// Whether SwanBar's helper and bundled strongSwan engine are installed and match this

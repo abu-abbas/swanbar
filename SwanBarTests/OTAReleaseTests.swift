@@ -30,7 +30,7 @@ final class OTAReleaseTests: XCTestCase {
         assertFailure(.staleRelease, try verify(installedVersion: "2.1.0"))
         assertFailure(.incompatibleRelease, try verify(architecture: "x86_64"))
         assertFailure(.incompatibleRelease, try verify(major: 26))
-        assertFailure(.staleRelease, try verify(now: Date(timeIntervalSince1970: 2_000_000_000)))
+        assertFailure(.expiredRelease, try verify(now: Date(timeIntervalSince1970: 2_000_000_000)))
 
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

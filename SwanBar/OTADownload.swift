@@ -1,7 +1,7 @@
 import Foundation
 
 public nonisolated enum OTADownload {
-    public enum DownloadError: Error { case rejectedResponse, sizeLimit }
+    public enum DownloadError: Error { case rejectedResponse, sizeLimit, missingReleaseAsset, incompleteRelease, noPublishedRelease }
 
     public struct Candidate: Sendable {
         public let release: OTARelease
@@ -13,8 +13,19 @@ public nonisolated enum OTADownload {
 
     public static func latest(installedBuild: UInt64, installedVersion: String) async throws -> Candidate {
         let key = try OTAReleaseTrust.productionKey()
-        let manifest = try await smallAsset("manifest.json", limit: 65_536)
-        let signature = try await smallAsset("manifest.sig", limit: 64)
+        let manifest: Data
+        do {
+            manifest = try await smallAsset("manifest.json", limit: 65_536)
+        } catch DownloadError.missingReleaseAsset {
+            if try await hasPublishedRelease() { throw DownloadError.incompleteRelease }
+            throw DownloadError.noPublishedRelease
+        }
+        let signature: Data
+        do {
+            signature = try await smallAsset("manifest.sig", limit: 64)
+        } catch DownloadError.missingReleaseAsset {
+            throw DownloadError.incompleteRelease
+        }
         #if arch(arm64)
         let architecture = "arm64"
         #else
@@ -50,6 +61,32 @@ public nonisolated enum OTADownload {
         return try release.verifiedArtifact(copying: handle)
     }
 
+    // The metadata response only distinguishes missing assets from an empty release
+    // feed. It grants no authority to present or install a candidate.
+    private static func hasPublishedRelease() async throws -> Bool {
+        let url = URL(string: "https://api.github.com/repos/abu-abbas/swanbar/releases/latest")!
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: RedirectPolicy(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (_, response) = try await session.bytes(for: request)
+        guard let response = response as? HTTPURLResponse, response.url == url else {
+            throw DownloadError.rejectedResponse
+        }
+        switch response.statusCode {
+        case 200: return true
+        case 404: return false
+        default: throw DownloadError.rejectedResponse
+        }
+    }
+
     private static func smallAsset(_ filename: String, limit: UInt64) async throws -> Data {
         guard let url = URL(string: "\(releaseBase)/\(filename)") else { throw DownloadError.rejectedResponse }
         var data = Data()
@@ -68,6 +105,9 @@ public nonisolated enum OTADownload {
         defer { session.invalidateAndCancel() }
         guard RedirectPolicy.allows(url) else { throw DownloadError.rejectedResponse }
         let (bytes, response) = try await session.bytes(from: url)
+        if let response = response as? HTTPURLResponse, response.statusCode == 404 {
+            throw DownloadError.missingReleaseAsset
+        }
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
               let finalURL = response.url, RedirectPolicy.allows(finalURL) else {
             throw DownloadError.rejectedResponse

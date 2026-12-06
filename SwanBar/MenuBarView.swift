@@ -32,35 +32,66 @@ struct MenuBarView: View {
             }
             Divider()
             profileRow
+            connectionAction
             Divider()
             footer
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 306)
     }
 
     private var header: some View {
         HStack {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("SwanBar")
-                    .font(.headline)
-                Text(viewModel.statusText)
-                    .font(.caption)
-                    .foregroundStyle(viewModel.lastErrorMessage != nil ? .red : .secondary)
-                    .lineLimit(2)
+            SwanMark(muted: viewModel.state == .disconnected, connecting: viewModel.state == .connecting)
+                .frame(width: 36, height: 28)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("SwanBar").font(.headline)
+                Label {
+                    HStack(spacing: 4) {
+                        Text(viewModel.statusText).lineLimit(2)
+                        if viewModel.isConnected, let start = viewModel.connectedSince {
+                            Text(start, style: .timer).monospacedDigit()
+                        }
+                    }
+                } icon: {
+                    Circle().fill(statusColor).frame(width: 7, height: 7)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             Spacer()
-            Toggle("", isOn: Binding(
-                get: { viewModel.isConnected || viewModel.state == .connecting },
-                set: { _ in viewModel.toggleConnection() }
-            ))
-            .toggleStyle(.switch)
-            .labelsHidden()
-            .disabled(viewModel.state == .connecting || viewModel.state == .disconnecting
-                || (viewModel.state == .disconnected && viewModel.engineState != .ready))
+            if let update = viewModel.verifiedUpdate, update.release.expiresAt > Date() {
+                Button {
+                    viewModel.softwareUpdateNavigationRequest = UUID()
+                    openWindow(id: "settings")
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                }
+                .help("Verified update available")
+                .accessibilityLabel("Verified update available")
+                .buttonStyle(.borderless)
+            }
+        }
+    }
+
+    private var connectionAction: some View {
+        Button {
+            viewModel.toggleConnection()
+        } label: {
+            Label(connectionActionTitle, systemImage: viewModel.isConnected ? "stop.fill" : "play.fill")
+                .frame(maxWidth: .infinity)
+        }
+        .controlSize(.large)
+        .disabled(viewModel.state == .connecting || viewModel.state == .disconnecting
+                  || (viewModel.state == .disconnected && viewModel.engineState != .ready))
+    }
+
+    private var connectionActionTitle: String {
+        switch viewModel.state {
+        case .connected: return "Disconnect"
+        case .connecting: return "Connecting…"
+        case .disconnecting: return "Disconnecting…"
+        case .disconnected: return "Connect"
         }
     }
 
@@ -138,68 +169,49 @@ struct MenuBarView: View {
     }
 
     private var profileRow: some View {
-        HStack {
-            Image(systemName: "shield.lefthalf.filled")
-                .foregroundStyle(.secondary)
-            Text(viewModel.profileName)
-                .font(.callout)
-            Spacer()
-            if viewModel.profiles.count > 1 {
-                Menu {
-                    ForEach(viewModel.profiles) { profile in
-                        Button {
-                            viewModel.selectProfile(profile.id)
-                        } label: {
-                            if profile.id == viewModel.activeProfileID {
-                                Label(profile.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(profile.displayName)
-                            }
+        VStack(alignment: .leading, spacing: 5) {
+            Text("VPN Profile").font(.caption).foregroundStyle(.secondary)
+            Menu {
+                ForEach(viewModel.profiles) { profile in
+                    Button {
+                        viewModel.selectProfile(profile.id)
+                    } label: {
+                        if profile.id == viewModel.activeProfileID {
+                            Label(profile.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(profile.displayName)
                         }
                     }
-                } label: {
-                    Text("IKEv1 · PSK+XAuth")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(viewModel.state != .disconnected)
-            } else {
-                Text("IKEv1 · PSK+XAuth")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Divider()
+                Button("Manage Profiles…") { openWindow(id: "settings") }
+            } label: {
+                Label(viewModel.profileName, systemImage: "shield")
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .accessibilityLabel("VPN Profile")
+            .accessibilityValue(viewModel.profileName)
+            .disabled(viewModel.state != .disconnected)
         }
     }
 
     private var footer: some View {
         HStack {
-            Button {
-                openWindow(id: "settings")
-            } label: {
-                Label("Settings…", systemImage: "gearshape")
-            }
-            .buttonStyle(.plain)
-            .font(.caption)
-
-            Button {
-                viewModel.saveDiagnosticLog()
-            } label: {
-                Label("Diagnostics…", systemImage: "stethoscope")
-            }
-            .buttonStyle(.plain)
-            .font(.caption)
-
-            Spacer()
-
-            Button("Quit") {
-                NSApplication.shared.terminate(nil)
-            }
-            .buttonStyle(.plain)
-            .font(.caption)
+            footerButton("Diagnostics", icon: "waveform.path.ecg") { openWindow(id: "diagnostics") }
+            footerButton("Settings", icon: "gearshape") { openWindow(id: "settings") }
+            footerButton("Quit", icon: "power") { NSApplication.shared.terminate(nil) }
         }
-        .foregroundStyle(.secondary)
+    }
+
+    private func footerButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon).accessibilityHidden(true)
+                Text(title).font(.caption)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderless)
     }
 
     private var statusColor: Color {
@@ -211,7 +223,8 @@ struct MenuBarView: View {
     }
 
     private func formattedRate(_ bytesPerSecond: Double) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .binary) + "/s"
+        if bytesPerSecond <= 0 { return "0 KB/s" }
+        return ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .binary) + "/s"
     }
 }
 

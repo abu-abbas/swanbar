@@ -23,6 +23,7 @@ let package = Package(
                 "SwanctlConfigRenderer.swift",
                 "SecretFile.swift",
                 "DiagnosticsLogger.swift",
+                "VPNDiagnostics.swift",
                 "ProcessRunner.swift",
                 "SplitDNS.swift",
                 "InstallationVerifier.swift",

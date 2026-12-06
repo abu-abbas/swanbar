@@ -7,7 +7,10 @@ struct SoftwareUpdateSettings: View {
     @State private var installing = false
     @AppStorage("softwareUpdateAutomaticallyCheck") private var automaticallyCheck = false
     @State private var task: Task<Void, Never>?
-    @State private var candidate: OTADownload.Candidate?
+    private var candidate: OTADownload.Candidate? {
+        guard let candidate = vpn.verifiedUpdate, candidate.release.expiresAt > Date() else { return nil }
+        return candidate
+    }
     @State private var snapshot: FileHandle?
     @State private var progress: Double?
     @State private var status: String?
@@ -89,7 +92,7 @@ struct SoftwareUpdateSettings: View {
 
     private func check() {
         guard task == nil else { return }
-        candidate = nil
+        vpn.verifiedUpdate = nil
         try? snapshot?.close()
         snapshot = nil
         run {
@@ -98,7 +101,9 @@ struct SoftwareUpdateSettings: View {
                 return
             }
             status = "Checking for updates…"
-            candidate = try await OTADownload.latest(installedBuild: installedBuild, installedVersion: version)
+            let verified = try await OTADownload.latest(installedBuild: installedBuild, installedVersion: version)
+            try Task.checkCancellation()
+            vpn.verifiedUpdate = verified
             status = nil
         }
     }
@@ -139,7 +144,19 @@ struct SoftwareUpdateSettings: View {
             do {
                 try await operation()
             } catch OTARelease.VerificationError.staleRelease {
-                status = "No newer, unexpired update is available."
+                status = "No newer update is available."
+            } catch OTARelease.VerificationError.expiredRelease {
+                status = "The available update manifest has expired."
+            } catch OTARelease.VerificationError.incompatibleRelease {
+                status = "This update is incompatible with this Mac."
+            } catch OTARelease.VerificationError.invalidSignature, OTARelease.VerificationError.invalidMetadata {
+                status = "The update metadata could not be verified."
+            } catch OTADownload.DownloadError.incompleteRelease {
+                status = "The latest release is missing its signed update metadata."
+            } catch OTADownload.DownloadError.noPublishedRelease {
+                status = "No published updates are available."
+            } catch OTADownload.DownloadError.missingReleaseAsset {
+                status = "An update file is missing from GitHub Releases."
             } catch OTAReleaseTrust.TrustError.productionKeyUnavailable {
                 status = "This build is not configured for software updates."
             } catch {

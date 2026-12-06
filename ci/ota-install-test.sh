@@ -95,8 +95,29 @@ stop_fixture_app() {
   return 1
 }
 
+# Use a distinct, valid icon representation for the predecessor and the failed
+# candidates so restoration cannot pass merely because fixture assets matched.
+fixture_icon="$work/alternate.icns"
+mkdir "$work/alternate.iconset"
+for rendition in SwanBar/Assets.xcassets/AppIcon.appiconset/dark_icon_*.png; do
+  filename="${rendition##*/}"
+  cp "$rendition" "$work/alternate.iconset/${filename#dark_}"
+done
+iconutil -c icns "$work/alternate.iconset" -o "$fixture_icon"
+replace_fixture_icon() {
+  local bundle="$1"
+  cp "$fixture_icon" "$bundle/Contents/Resources/AppIcon.icns"
+  codesign --force --sign - --options runtime "$bundle"
+  codesign --verify --deep --strict "$bundle"
+}
 stage_app "$work/old/SwanBar.app" 1.0.0 100 alternate
+replace_fixture_icon "$work/old/SwanBar.app"
 stage_app "$work/new/SwanBar.app" 1.0.1 101
+icon_path=Contents/Resources/AppIcon.icns
+if cmp -s "$work/old/SwanBar.app/$icon_path" "$work/new/SwanBar.app/$icon_path"; then
+  echo "OTA icon fixtures must differ" >&2
+  exit 1
+fi
 release "$work/new/SwanBar.app" 1.0.1 101 "$work/request"
 sudo /bin/bash "$work/old/SwanBar.app/Contents/Resources/Install/install.sh" "$work/old/SwanBar.app"
 test "$(baseline)" = 100
@@ -130,11 +151,14 @@ if ! attempt "$work/request"; then
   exit 1
 fi
 test "$(baseline)" = 101
+cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
 test "$(readlink "$engine_root/current")" = "versions/$original_id"
 sudo test ! -e "$engine_root/versions/$alternate_id"
 expected_engine_directory="$(stat -f '%d:%i' "$engine_root/versions/$original_id")"
 expected_engine="$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')"
 assert_restored_engine() {
+  cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
+  codesign --verify --deep --strict "$installed"
   test "$(stat -f '%d:%i' "$engine_root/versions/$original_id")" = "$expected_engine_directory"
   test "$(readlink "$engine_root/current")" = "versions/$original_id"
   test "$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')" = "$expected_engine"
@@ -187,6 +211,7 @@ test_startup() {
   stage_app "$work/broken/SwanBar.app" 1.0.2 102 alternate
   xcrun swiftc "$work/fail.swift" -o "$work/broken/SwanBar.app/Contents/MacOS/SwanBar"
   codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
+  replace_fixture_icon "$work/broken/SwanBar.app"
   release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
   if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
   cat "$work/failed-startup"
@@ -203,6 +228,7 @@ test_recovery() {
   printf '%s\n' 'import AppKit' 'NSApplication.shared.run()' > "$work/interruption.swift"
   xcrun swiftc "$work/interruption.swift" -o "$work/interruption/SwanBar.app/Contents/MacOS/SwanBar"
   codesign --force --sign - --options runtime "$work/interruption/SwanBar.app"
+  replace_fixture_icon "$work/interruption/SwanBar.app"
   release "$work/interruption/SwanBar.app" 1.0.4 104 "$work/interruption-request"
 
   pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
