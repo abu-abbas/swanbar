@@ -178,6 +178,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          COMMIT: ${{ steps.version.outputs.commit }}
           SWANBAR_OTA_SIGNING_KEY: ${{ secrets.SWANBAR_OTA_SIGNING_KEY }}
         run: |
           set -euo pipefail
@@ -185,7 +186,10 @@ jobs:
           archive="build/release/SwanBar-$VERSION-ota.zip"
           codesign --verify --deep --strict "$app"
           python3 tools/pack-ota.py "$app" "$archive"
-          printf '%s\n' "SwanBar $VERSION (build $BUILD_NUMBER)" > build/ota-release-notes.txt
+          # The in-app change list: pull requests merged since the previous release tag,
+          # as plain text. It is signed with the manifest, so it can't be altered later.
+          python3 -I tools/ota-release-notes.py "$VERSION" "$COMMIT" build/ota-release-notes.txt
+          cat build/ota-release-notes.txt
           build/sign-ota "$VERSION" "$BUILD_NUMBER" "$archive" build/release build/ota-release-notes.txt
           (cd build/release && shasum -a 256 "SwanBar-$VERSION-ota.zip" > "SwanBar-$VERSION-ota.zip.sha256")
 

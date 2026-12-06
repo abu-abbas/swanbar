@@ -24,7 +24,12 @@ with zipfile.ZipFile(archive) as package:
     if (Path(app) / catalog).is_file():
         assert package.read(f"SwanBar.app/{catalog}") == (Path(app) / catalog).read_bytes()
 PYTHON
-printf '%s\n' 'OTA CI signing fixture' > "$fixture/notes.txt"
+# The release's own generator writes the in-app change list from git history.
+python3 -I tools/ota-release-notes.py "$version" "$(git rev-parse HEAD)" "$fixture/notes.txt"
+test -s "$fixture/notes.txt"
+printf -- '- Hidden \342\200\256 override\n' > "$fixture/bidi-notes.txt"
+printf -- '- Escape \033[31m\n' > "$fixture/control-notes.txt"
+head -c 4001 /dev/zero | tr '\0' 'a' > "$fixture/long-notes.txt"
 
 # Compile the production signer against the real, fail-closed trust source first.
 sources=(SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplication.swift tools/SignOTA.swift)
@@ -64,8 +69,25 @@ if SWANBAR_OTA_SIGNING_KEY="$(cat "$fixture/other-key")" "$fixture/test-signer" 
   exit 1
 fi
 SWANBAR_OTA_SIGNING_KEY="$(cat "$fixture/key")" "$fixture/test-signer" --check-key
+# Notes that are not plain text within the client limit never get signed.
+for bad in bidi control long; do
+  if SWANBAR_OTA_SIGNING_KEY="$(cat "$fixture/key")" "$fixture/test-signer" \
+      "$version" "$build" "$archive" "$fixture" "$fixture/$bad-notes.txt" > "$fixture/notes.log" 2>&1; then
+    echo "OTA signer accepted $bad release notes" >&2
+    exit 1
+  fi
+  test ! -e "$fixture/manifest.json" && test ! -e "$fixture/manifest.sig"
+done
 SWANBAR_OTA_SIGNING_KEY="$(cat "$fixture/key")" "$fixture/test-signer" \
   "$version" "$build" "$archive" "$fixture" "$fixture/notes.txt"
 test -s "$fixture/manifest.json"
 test "$(stat -f '%z' "$fixture/manifest.sig")" -eq 64
+python3 - "$fixture/manifest.json" "$fixture/notes.txt" <<'PYTHON'
+import json
+import sys
+
+manifest, notes = sys.argv[1:]
+with open(manifest, encoding="utf-8") as handle, open(notes, encoding="utf-8") as expected:
+    assert json.load(handle)["releaseNotes"] == expected.read()
+PYTHON
 echo "OTA signer rejected a missing secret and validated a signed-app archive using an ephemeral trust anchor."

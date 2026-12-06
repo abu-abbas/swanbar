@@ -53,6 +53,36 @@ final class OTAReleaseTests: XCTestCase {
         assertFailure(.invalidArtifactSource, try release.verifiedArtifact(copying: pipe.fileHandleForReading))
     }
 
+    func testReleaseNotesAreSignedPlainTextWithinLimits() {
+        XCTAssertTrue(OTAReleaseNotes.isValid("- Show the change list (#16)\n- Fix reconnect after rollback (#15)\n"))
+        XCTAssertTrue(OTAReleaseNotes.isValid("SwanBar 1.2.3 (build 200)\n"), "older manifests stay valid")
+        XCTAssertTrue(OTAReleaseNotes.isValid(String(repeating: "é", count: OTAReleaseNotes.maximumBytes / 2)))
+        XCTAssertFalse(OTAReleaseNotes.isValid(String(repeating: "a", count: OTAReleaseNotes.maximumBytes + 1)))
+        XCTAssertFalse(OTAReleaseNotes.isValid("- tab\there"))
+        XCTAssertFalse(OTAReleaseNotes.isValid("- carriage\r\nreturn"))
+        XCTAssertFalse(OTAReleaseNotes.isValid("- \u{202E}gpj.exe"), "bidi override")
+        XCTAssertFalse(OTAReleaseNotes.isValid("- escape \u{1B}[31m"))
+    }
+
+    func testReleaseNotesDisplayIsSanitizedAndBounded() {
+        XCTAssertEqual(OTAReleaseNotes.display(""), "")
+        XCTAssertEqual(OTAReleaseNotes.display("SwanBar 1.2.3 (build 200)\n"), "SwanBar 1.2.3 (build 200)")
+        XCTAssertEqual(OTAReleaseNotes.display("\n\n- One\r\n\r\n\r\n- Two\t \n\n"), "- One\n\n- Two")
+        XCTAssertEqual(OTAReleaseNotes.display("- A\u{202E}B\u{200B}C\u{1B}D\u{2028}- E"), "- ABCD\n- E")
+        XCTAssertEqual(OTAReleaseNotes.display("<b>bold</b> [link](https://example.com)"),
+                       "<b>bold</b> [link](https://example.com)", "shown verbatim, never interpreted")
+
+        let many = (1...40).map { "- Change \($0)" }.joined(separator: "\n")
+        let lines = OTAReleaseNotes.display(many).components(separatedBy: "\n")
+        XCTAssertEqual(lines.count, 31)
+        XCTAssertEqual(lines[29], "- Change 30")
+        XCTAssertEqual(lines.last, "…")
+
+        let long = OTAReleaseNotes.display(String(repeating: "x", count: 5_000))
+        XCTAssertEqual(long, String(repeating: "x", count: 2_000) + "…")
+        XCTAssertEqual(OTAReleaseNotes.display("abc\ndef", maximumCharacters: 3), "abc\n…")
+    }
+
     private func assertFailure<T>(
         _ expected: OTARelease.VerificationError, _ operation: @autoclosure () throws -> T,
         file: StaticString = #filePath, line: UInt = #line

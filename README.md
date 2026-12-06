@@ -101,6 +101,14 @@ by release ID. If final verification fails, the workflow checks or restores
 the warning on that draft and reports when it cannot confirm the warning.
 Publication remains a manual owner action.
 
+The in-app update notes (Settings → Software Update → What's New) list the pull
+requests merged into `main` since the previous release tag, taken from the merge
+commits by `tools/ota-release-notes.py`. That plain-text list is signed into the OTA
+manifest with the rest of the release, so editing the GitHub release text afterwards
+doesn't change what the app shows. The signer refuses notes over 4,000 bytes or with
+control or invisible formatting characters, and the app shows them verbatim (no
+Markdown, links or HTML), capped at 30 lines.
+
 If a run fails:
 
 1. Use the run log to identify the exact tag, build SHA, and draft ID if one
