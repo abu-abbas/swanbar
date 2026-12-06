@@ -18,6 +18,12 @@ final class VPNDiagnosticsTests: XCTestCase {
         XCTAssertEqual(filtered.loss, 100)
     }
 
+    func testLocalRouteOnlySuppliesNumericGateway() {
+        XCTAssertEqual(VPNDiagnostics.numericGateway(in: "gateway: 192.0.2.1"), "192.0.2.1")
+        XCTAssertNil(VPNDiagnostics.numericGateway(in: "gateway: link#18"))
+        XCTAssertNil(VPNDiagnostics.numericGateway(in: "gateway: 999.0.2.1"))
+    }
+
     func testProbeValidation() {
         XCTAssertEqual(VPNDiagnostics.target("office.example"), "office.example")
         XCTAssertNil(VPNDiagnostics.target("-t"))

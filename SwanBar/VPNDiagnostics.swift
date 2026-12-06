@@ -18,11 +18,25 @@ nonisolated struct DiagnosticReport: Codable, Identifiable, Sendable {
     var uploadMbps: Double?
     var dnsMilliseconds: Double?
     var serviceMilliseconds: Double?
+    var localGatewayMilliseconds: Double?
+    var internetMilliseconds: Double?
+    var serviceTCPMilliseconds: Double?
+    var serviceTLSMilliseconds: Double?
+    var serviceFirstByteMilliseconds: Double?
+    var transferredBytes: Int?
+    var appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
+    var platformVersion = ProcessInfo.processInfo.operatingSystemVersionString
 
     // Only typed metrics and fixed status strings enter the report. Probe output,
     // credentials, profile identifiers, addresses and destinations stay in memory.
     var summary: String {
         let metrics = [
+            localGatewayMilliseconds.map { String(format: "Local gateway RTT: %.1f ms", $0) },
+            internetMilliseconds.map { String(format: "Internet HTTPS HEAD: %.1f ms", $0) },
+            serviceTCPMilliseconds.map { String(format: "Internal TCP setup: %.1f ms", $0) },
+            serviceTLSMilliseconds.map { String(format: "Internal TLS handshake: %.1f ms", $0) },
+            serviceFirstByteMilliseconds.map { String(format: "Internal time to first byte: %.1f ms", $0) },
+            transferredBytes.map { "Measured payload: \($0) bytes" },
             latency.map { String(format: "Latency: %.1f ms", $0) },
             loss.map { String(format: "Packet loss: %.0f%%", $0) },
             jitter.map { String(format: "Jitter: %.1f ms", $0) },
@@ -32,7 +46,7 @@ nonisolated struct DiagnosticReport: Codable, Identifiable, Sendable {
             uploadMbps.map { String(format: "Upload: %.2f Mbps (route unverified)", $0) },
             downloadMbps.map { String(format: "Download: %.2f Mbps (route unverified)", $0) },
         ].compactMap { $0 }
-        return (["SwanBar VPN Diagnostics", date.ISO8601Format(), connected ? "VPN connected" : "VPN inactive"]
+        return (["SwanBar VPN Diagnostics", date.ISO8601Format(), "SwanBar \(appVersion) · \(platformVersion)", connected ? "VPN connected" : "VPN inactive"]
             + checks.map { "\($0.name): \($0.outcome)" } + metrics).joined(separator: "\n")
     }
 }
@@ -70,10 +84,17 @@ nonisolated enum VPNDiagnostics {
         let started = ContinuousClock.now
         var report = DiagnosticReport(connected: connected)
         let local = try await command("/sbin/route", ["-n", "get", "default"], seconds: 3)
-        report.checks.append(.init(name: "Local network", outcome: local?.exitCode == 0
-            ? "IPv4 default route present. Link reachability unverified." : "No IPv4 default route confirmed"))
+        if local?.exitCode == 0, let gateway = numericGateway(in: local?.stdout ?? "") {
+            let ping = try await command("/sbin/ping", ["-n", "-c", "2", gateway], seconds: 4)
+            report.localGatewayMilliseconds = pingMetrics(ping?.stdout ?? "").latency
+            report.checks.append(.init(name: "Local gateway ICMP", outcome: report.localGatewayMilliseconds == nil
+                ? "No reply observed. ICMP may be filtered." : "Reply received"))
+        } else {
+            report.checks.append(.init(name: "Local network", outcome: "No IPv4 next hop confirmed"))
+        }
         if let internet {
             let check = try await probeHTTPS(internet)
+            report.internetMilliseconds = check.total
             report.checks.append(.init(name: "Internet HTTPS", outcome: check.outcome))
         } else {
             report.checks.append(.init(name: "Internet HTTPS", outcome: "Skipped. No endpoint configured."))
@@ -87,7 +108,7 @@ nonisolated enum VPNDiagnostics {
             report.loss = metrics.loss
             report.jitter = metrics.jitter
             report.checks.append(.init(name: "Gateway ICMP", outcome: metrics.latency == nil
-                ? "No reply observed. ICMP may be filtered." : "Reply received"))
+                ? "No reply observed. ICMP may be filtered." : "Reply received in a four-request sample"))
             let route = try await command("/sbin/route", ["-n", "get", ipv6 ? "-inet6" : "-inet", gateway], seconds: 3)
             report.checks.append(.init(name: "Gateway route", outcome: route?.exitCode == 0
                 ? "Route found. IPsec traversal unverified." : "No route confirmed"))
@@ -122,7 +143,10 @@ nonisolated enum VPNDiagnostics {
                 endpoint.host = hostname
                 if let url = endpoint.url {
                     let service = try await probeHTTPS(url)
-                    report.serviceMilliseconds = service.milliseconds
+                    report.serviceMilliseconds = service.total
+                    report.serviceTCPMilliseconds = service.tcp
+                    report.serviceTLSMilliseconds = service.tls
+                    report.serviceFirstByteMilliseconds = service.firstByte
                     report.checks.append(.init(name: "Internal HTTPS", outcome: service.outcome))
                 }
             }
@@ -130,19 +154,48 @@ nonisolated enum VPNDiagnostics {
             report.checks.append(.init(name: "Internal DNS", outcome: "Skipped. Requires VPN and a configured hostname."))
         }
         report.durationSeconds = elapsed(since: started)
-        report.checks.append(.init(name: "Assessment", outcome: "Use individual results to narrow down the issue. The cause has not been established."))
+        if let loss = report.loss, loss > 0 {
+            report.checks.append(.init(name: "Observation", outcome: "The gateway missed ICMP replies. Compare an authorized HTTPS probe for application reachability."))
+        } else if report.latency == nil {
+            report.checks.append(.init(name: "Observation", outcome: "The gateway latency sample is unavailable."))
+        }
         return report
     }
 
-    private static func probeHTTPS(_ url: URL) async throws -> (outcome: String, milliseconds: Double?) {
+    static func numericGateway(in output: String) -> String? {
+        for line in output.split(separator: "\n") {
+            let columns = line.split(whereSeparator: \.isWhitespace)
+            guard columns.count == 2, columns[0] == "gateway:" else { continue }
+            let octets = columns[1].split(separator: ".", omittingEmptySubsequences: false)
+            if octets.count == 4 && octets.allSatisfy({ UInt8($0) != nil }) { return String(columns[1]) }
+        }
+        return nil
+    }
+
+    private struct HTTPSProbe {
+        var outcome: String
+        var tcp: Double? = nil
+        var tls: Double? = nil
+        var firstByte: Double? = nil
+        var total: Double? = nil
+    }
+
+    private static func probeHTTPS(_ url: URL) async throws -> HTTPSProbe {
+        let format = "%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}"
         let service = try await command("/usr/bin/curl", curlOptions + [
-            "--head", "--max-time", "6", "--write-out", "%{http_code} %{time_total}", "--url", url.absoluteString,
+            "--head", "--max-time", "6", "--write-out", format, "--url", url.absoluteString,
         ], seconds: 8)
         let fields = service?.stdout.split(separator: " ") ?? []
-        guard service?.exitCode == 0, fields.count == 2, let code = Int(fields[0]), (100...599).contains(code) else {
-            return (curlFailure(service?.exitCode), nil)
+        guard service?.exitCode == 0, fields.count == 6, let code = Int(fields[0]), (100...599).contains(code) else {
+            return HTTPSProbe(outcome: curlFailure(service?.exitCode))
         }
-        return ("HTTP response \(code). IPsec traversal unverified.", Double(fields[1]).map { $0 * 1_000 })
+        let times = fields.dropFirst().compactMap { Double($0) }
+        let outcome = "HTTP response \(code). IPsec traversal unverified."
+        guard times.count == 5, times.allSatisfy({ $0.isFinite && $0 >= 0 }),
+              times == times.sorted(), times[2] > 0 else { return HTTPSProbe(outcome: outcome) }
+        return HTTPSProbe(outcome: outcome, tcp: (times[1] - times[0]) * 1_000,
+                          tls: (times[2] - times[1]) * 1_000,
+                          firstByte: times[3] * 1_000, total: times[4] * 1_000)
     }
 
     static func throughputURL(_ input: String) -> URL? {
@@ -169,8 +222,8 @@ nonisolated enum VPNDiagnostics {
         }
     }
 
-    static func transfer(_ url: URL, upload: Bool, seconds: Int, mebibytes: Int) async throws -> (rate: Double?, outcome: String) {
-        guard (4...20).contains(seconds), (1...8).contains(mebibytes) else { return (nil, "Unsupported transfer limits") }
+    static func transfer(_ url: URL, upload: Bool, seconds: Int, mebibytes: Int) async throws -> (rate: Double?, bytes: Int?, outcome: String) {
+        guard (4...20).contains(seconds), (1...8).contains(mebibytes) else { return (nil, nil, "Unsupported transfer limits") }
         let limit = mebibytes * 1_048_576
         var arguments = curlOptions + ["--fail", "--max-time", String(seconds), "--max-filesize", String(limit)]
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -188,15 +241,15 @@ nonisolated enum VPNDiagnostics {
             arguments += ["--range", "0-\(limit - 1)", "--write-out", "%{http_code} %{size_download} %{speed_download}"]
         }
         let result = try await command("/usr/bin/curl", arguments + ["--url", url.absoluteString], seconds: TimeInterval(seconds + 2))
-        guard let result, result.exitCode == 0 else { return (nil, curlFailure(result?.exitCode)) }
+        guard let result, result.exitCode == 0 else { return (nil, nil, curlFailure(result?.exitCode)) }
         let fields = result.stdout.split(separator: " ")
         guard fields.count == 3, let code = Int(fields[0]),
               upload ? (200...299).contains(code) : [200, 206].contains(code),
               let bytes = Int(fields[1]), upload ? bytes == 1_048_576 : (1...limit).contains(bytes),
               let rate = Double(fields[2]), rate.isFinite, rate > 0 else {
-            return (nil, "Endpoint did not complete the bounded transfer")
+            return (nil, nil, "Endpoint did not complete the bounded transfer")
         }
-        return (rate * 8 / 1_000_000, "Measured. IPsec traversal unverified.")
+        return (rate * 8 / 1_000_000, bytes, "Measured. IPsec traversal unverified.")
     }
 
     private static func command(_ path: String, _ arguments: [String], seconds: TimeInterval) async throws -> ProcessResult? {

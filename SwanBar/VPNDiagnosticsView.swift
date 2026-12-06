@@ -130,6 +130,7 @@ struct VPNDiagnosticsView: View {
             var result = DiagnosticReport(connected: connected)
             let started = ContinuousClock.now
             let measurement = try await VPNDiagnostics.transfer(url, upload: uploading, seconds: timeLimit, mebibytes: byteLimit)
+            result.transferredBytes = measurement.bytes
             result.durationSeconds = VPNDiagnostics.elapsed(since: started)
             if uploading { result.uploadMbps = measurement.rate } else { result.downloadMbps = measurement.rate }
             result.checks.append(.init(name: uploading ? "Upload" : "Download", outcome: measurement.outcome))
