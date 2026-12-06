@@ -1,12 +1,16 @@
 import AppKit
+import Observation
 import OSLog
 import SwiftUI
 
 @MainActor
+@Observable
 private final class AppLifecycle {
     static let shared = AppLifecycle()
     static let recoveryJob = "/Library/LaunchDaemons/io.github.abu-abbas.SwanBar.ota-recovery.plist"
-    private var lease: AppInstanceLease?
+    @ObservationIgnored private var lease: AppInstanceLease?
+    private(set) var viewModel: VPNViewModel?
+    private(set) var completedUpdate = false
 
     func claimUI() throws -> Bool {
         guard !FileManager.default.fileExists(atPath: Self.recoveryJob) else { return false }
@@ -19,26 +23,16 @@ private final class AppLifecycle {
         return lease != nil
     }
 
-}
-
-@main
-struct SwanBarApp: App {
-    @State private var viewModel: VPNViewModel?
-    @State private var completedUpdate = false
-
-    init() {
-        CommandLineMode.runIfRequested()
+    func start() {
         if let argument = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--ota-startup=") }) {
             guard let id = UUID(uuidString: String(argument.dropFirst("--ota-startup=".count))) else { exit(1) }
-            _viewModel = State(initialValue: nil)
-            DispatchQueue.main.async { Task { await completeHandover(id) } }
+            DispatchQueue.main.async { Task { await self.completeHandover(id) } }
         } else if CommandLine.arguments.contains("--setup-relaunch"),
                   Bundle.main.bundleURL.path == PrivilegedPaths.installedApp {
-            _viewModel = State(initialValue: nil)
-            DispatchQueue.main.async { Task { await completeHandover(nil) } }
+            DispatchQueue.main.async { Task { await self.completeHandover(nil) } }
         } else {
-            guard (try? AppLifecycle.shared.claimUI()) == true else { exit(0) }
-            _viewModel = State(initialValue: VPNViewModel())
+            guard (try? claimUI()) == true else { exit(0) }
+            viewModel = VPNViewModel()
         }
     }
 
@@ -59,7 +53,7 @@ struct SwanBarApp: App {
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(90))
             while ContinuousClock.now < deadline {
-                if predecessors.allSatisfy(\.isTerminated), try AppLifecycle.shared.claimUI() {
+                if predecessors.allSatisfy(\.isTerminated), try claimUI() {
                     if id != nil, EngineSetup.state() != .ready {
                         throw CocoaError(.fileReadNoPermission)
                     }
@@ -76,6 +70,19 @@ struct SwanBarApp: App {
             .error("SwanBar could not finish the authenticated application handover.")
         NSApp.terminate(nil)
     }
+
+}
+
+@main
+struct SwanBarApp: App {
+    @State private var lifecycle = AppLifecycle.shared
+
+    init() {
+        CommandLineMode.runIfRequested()
+        AppLifecycle.shared.start()
+    }
+
+    private var viewModel: VPNViewModel? { lifecycle.viewModel }
 
     private var statusImageState: SwanStatusImages.State {
         switch viewModel?.state ?? .disconnected {
@@ -104,7 +111,7 @@ struct SwanBarApp: App {
             if let viewModel {
                 SettingsView()
                     .environment(viewModel)
-                    .environment(\.otaHandoverCompleted, completedUpdate)
+                    .environment(\.otaHandoverCompleted, lifecycle.completedUpdate)
             }
         }
         .windowResizability(.contentSize)
