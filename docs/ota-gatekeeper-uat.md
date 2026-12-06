@@ -48,8 +48,11 @@ Not established:
    coordinated launch is refused or exits, the coordinator no longer rolls
    back at once; it keeps the same 60 second window. Opening SwanBar from
    Applications during that window can confirm the pending transaction,
-   whether macOS starts the new bundle or reopens the running predecessor,
-   which then starts the installed build. The helper accepts confirmation
+   whether macOS starts the new bundle or only reopens or activates the
+   running predecessor, which then starts the installed build. The
+   predecessor compares the CDHash it recorded at launch with the installed
+   bundle: signing information is read through the bundle on disk, so a
+   later read would already return the replacement's hash. The helper accepts confirmation
    only from the installed candidate CDHash (the existing listener
    requirement) and from the user recorded as authorizing the update.
    Transactions begun by v1.2.3 or earlier coordinators have no such
