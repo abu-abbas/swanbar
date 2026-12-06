@@ -20,6 +20,23 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 1)
     }
 
+    func testHandoverReservationCoexistsWithPredecessorInterface() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let handover = try XCTUnwrap(AppInstanceLease.acquire(in: directory, purpose: .handover))
+        try withExtendedLifetime(handover) {
+            try withExtendedLifetime(XCTUnwrap(AppInstanceLease.acquire(in: directory))) {
+                XCTAssertNil(try AppInstanceLease.acquire(in: directory, purpose: .handover))
+                XCTAssertNil(try AppInstanceLease.acquire(in: directory))
+            }
+            XCTAssertNil(try AppInstanceLease.acquire(in: directory, purpose: .handover))
+            XCTAssertNotNil(try AppInstanceLease.acquire(in: directory))
+        }
+    }
+
     func testKeychainMissingIsDistinctFromDeniedOrInvalid() throws {
         XCTAssertNil(try VPNKeychainStore.decodeRead(status: errSecItemNotFound, data: nil))
         for status in [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled] {

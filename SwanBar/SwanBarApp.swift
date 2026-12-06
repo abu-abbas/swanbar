@@ -31,8 +31,13 @@ private final class AppLifecycle {
                   Bundle.main.bundleURL.path == PrivilegedPaths.installedApp {
             DispatchQueue.main.async { Task { await self.completeHandover(nil) } }
         } else {
-            guard (try? claimUI()) == true else { exit(0) }
-            viewModel = VPNViewModel()
+            do {
+                guard let launchGate = try AppInstanceLease.acquire(purpose: .handover) else { exit(0) }
+                try withExtendedLifetime(launchGate) {
+                    guard try claimUI() else { exit(0) }
+                    viewModel = VPNViewModel()
+                }
+            } catch { exit(1) }
         }
     }
 
@@ -46,6 +51,13 @@ private final class AppLifecycle {
             .filter { $0.processIdentifier != ownPID }
         let logger = Logger(subsystem: identifier, category: "OTAStartup")
         do {
+            // Reserve the successor's turn before acknowledging health. Normal
+            // launches cannot steal the UI lease in the gap after predecessor exit.
+            guard let handover = try AppInstanceLease.acquire(purpose: .handover) else {
+                NSApp.terminate(nil)
+                return
+            }
+            defer { withExtendedLifetime(handover) {} }
             if let id {
                 let path = Bundle.main.bundleURL.resolvingSymlinksInPath()
                 let installedPath = URL(fileURLWithPath: PrivilegedPaths.installedApp).resolvingSymlinksInPath()

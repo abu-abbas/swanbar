@@ -184,6 +184,18 @@ assert_user_data() {
       -w "$fixture_keychain")" = "test-only-$kind"
   done
 }
+await_only_app() {
+  local expected="$1" actual=""
+  for i in {1..40}; do
+    actual="$(pgrep -x SwanBar || true)"
+    if [ "$actual" = "$expected" ]; then return 0; fi
+    sleep 0.25
+  done
+  echo "Expected only SwanBar PID $expected; observed: $actual" >&2
+  sudo /usr/bin/log show --last 2m --style compact \
+    --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+  return 1
+}
 # Start the real predecessor before replacement and verify a repeated launch
 # does not create a second lasting GUI process.
 open -a "$installed"
@@ -196,7 +208,7 @@ done
 sleep 1
 open -n -a "$installed"
 sleep 1
-test "$(pgrep -x SwanBar)" = "$predecessor_pid"
+await_only_app "$predecessor_pid"
 ps -o rss= -p "$predecessor_pid" | awk '{print "Predecessor app RSS (KiB): " $1}'
 if ! attempt "$work/request"; then
   stat -f '%Sp %N' "$installed" "$installed/Contents/MacOS" "$app_bin"
@@ -217,7 +229,7 @@ done
 test "$successor_pid" != "$predecessor_pid"
 open -n -a "$installed"
 sleep 1
-test "$(pgrep -x SwanBar)" = "$successor_pid"
+await_only_app "$successor_pid"
 ps -o rss= -p "$successor_pid" | awk '{print "Successor app RSS (KiB): " $1}'
 assert_user_data
 test "$(baseline)" = 101

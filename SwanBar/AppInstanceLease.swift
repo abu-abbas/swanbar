@@ -6,7 +6,10 @@ import Foundation
 final nonisolated class AppInstanceLease {
     private let descriptor: Int32
 
-    static func acquire(in directory: URL = FileManager.default.temporaryDirectory) throws -> AppInstanceLease? {
+    enum Purpose: Equatable { case interface, handover }
+
+    static func acquire(in directory: URL = FileManager.default.temporaryDirectory,
+                        purpose: Purpose = .interface) throws -> AppInstanceLease? {
         let dir = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dir >= 0 else { throw CocoaError(.fileReadNoPermission) }
         defer { _ = close(dir) }
@@ -14,7 +17,8 @@ final nonisolated class AppInstanceLease {
         guard fstat(dir, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o022 == 0 else {
             throw CocoaError(.fileReadNoPermission)
         }
-        let fd = openat(dir, "io.github.abu-abbas.SwanBar.gui.lock",
+        let name = purpose == .interface ? "io.github.abu-abbas.SwanBar.gui.lock" : "io.github.abu-abbas.SwanBar.handover.lock"
+        let fd = openat(dir, name,
                         O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
         guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_nlink == 1,
