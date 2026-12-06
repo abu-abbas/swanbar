@@ -61,6 +61,11 @@ public nonisolated struct OTARelease: Decodable, Sendable {
     /// Pass an already-open download from the unprivileged side. Extract only from the
     /// returned handle, which owns an anonymous snapshot of the authenticated bytes.
     public func verifiedArtifact(copying source: FileHandle) throws -> FileHandle {
+        try verifiedArtifact(copying: source, checkCancellation: {})
+    }
+
+    func verifiedArtifact(copying source: FileHandle, checkCancellation: () throws -> Void) throws -> FileHandle {
+        try checkCancellation()
         var sourceInfo = stat()
         guard fstat(source.fileDescriptor, &sourceInfo) == 0,
               sourceInfo.st_mode & S_IFMT == S_IFREG else {
@@ -77,7 +82,9 @@ public nonisolated struct OTARelease: Decodable, Sendable {
             guard unlink(name) == 0 else { throw VerificationError.stagingFailed }
             var digest = SHA256()
             var size: UInt64 = 0
-            while let data = try source.read(upToCount: 1 << 20), !data.isEmpty {
+            while true {
+                try checkCancellation()
+                guard let data = try source.read(upToCount: 1 << 20), !data.isEmpty else { break }
                 size += UInt64(data.count)
                 guard size <= artifactSize else { throw VerificationError.artifactSizeMismatch }
                 digest.update(data: data)
@@ -87,6 +94,7 @@ public nonisolated struct OTARelease: Decodable, Sendable {
             let hex = digest.finalize().map { String(format: "%02x", $0) }.joined()
             guard hex == sha256 else { throw VerificationError.artifactDigestMismatch }
             try snapshot.seek(toOffset: 0)
+            try checkCancellation()
             return snapshot
         } catch {
             try? snapshot.close()

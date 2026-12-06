@@ -30,6 +30,20 @@ final class OTADownloadTests: XCTestCase {
             try snapshot.close()
         }
 
+        // Cancel from the progress callback on the download task itself, after
+        // successful HTTP completion and before verification returns a snapshot.
+        let verifier = Task {
+            try await fetch("/update.zip") { progress in
+                if progress.verifying { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do {
+            let unexpected = try await verifier.value
+            try unexpected.close()
+            XCTFail("Cancelled verification returned a snapshot")
+        } catch is CancellationError {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path), [])
+
         for (route, code) in [("/missing?token=SECRET", "http-response"), ("/deny", "redirect-policy"),
                               ("/oversized", "size-limit"), ("/wrong-hash", "hash-mismatch")] {
             do {
@@ -87,6 +101,28 @@ final class OTADownloadTests: XCTestCase {
             } catch is CancellationError {}
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path), [])
         }
+    }
+
+    func testVerificationStopsBetweenSnapshotChunks() throws {
+        let chunkSize = 1 << 20
+        let bytes = Data(repeating: 0x61, count: 3 * chunkSize)
+        let release = try authenticatedRelease(bytes)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try bytes.write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = try FileHandle(forReadingFrom: file)
+        defer { try? source.close() }
+
+        XCTAssertThrowsError(try release.verifiedArtifact(copying: source) {
+            if try source.offset() >= UInt64(chunkSize) { throw CancellationError() }
+        }) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(try source.offset(), UInt64(chunkSize))
+
+        let snapshot = try release.verifiedArtifact(copying: source)
+        defer { try? snapshot.close() }
+        XCTAssertEqual(try snapshot.readToEnd(), bytes)
     }
 
     private func authenticatedRelease(_ artifact: Data) throws -> OTARelease {

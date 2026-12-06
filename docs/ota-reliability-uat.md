@@ -24,7 +24,9 @@ iterated one asynchronous byte at a time and awaited UI progress for each
 64 KiB block. The new delegate processes Foundation data chunks on a
 serial delegate queue, limits bytes before writing, and publishes measured
 progress at most five times per second during normal transfer. It waits
-for HTTP completion before authenticating the private snapshot. The
+for HTTP completion before authenticating the private snapshot. The 120-second budget covers the
+transfer attempts and retry backoff. Local verification checks cancellation
+between chunks and closes the partial anonymous snapshot if cancelled. The
 artifact size is independent of in-memory buffering. A controlled loopback
 server covers exact length, chunking, late EOF, truncation and timeout;
 it does not model GitHub CDN routing or HTTP protocol negotiation.
@@ -45,7 +47,8 @@ it does not model GitHub CDN routing or HTTP protocol negotiation.
 - [ ] Offer a genuinely newer signed release and check manually in Settings.
 - [ ] Verify determinate bytes, speed, percent, verifying state and explicit
   install confirmation with the VPN inactive.
-- [ ] Cancel once during transfer and once during a retry. Verify clean retry.
+- [ ] Cancel once during transfer and once during a retry. Cancel during verification if the package size allows
+  time to do so. Verify no install action becomes available and a fresh download works.
 - [ ] Install and relaunch. Check version, menu icon, profiles and Keychain.
 - [ ] Connect via IKEv1 PSK+XAuth, verify split DNS and internal applications
   and database access, disconnect and verify cleanup.

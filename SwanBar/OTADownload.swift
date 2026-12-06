@@ -71,6 +71,8 @@ public nonisolated enum OTADownload {
 
     // The caller owns the authenticated snapshot. Each attempt uses a fresh
     // request and staging file, with no pathname surviving success or failure.
+    // The budget covers network attempts and backoff. Local verification
+    // cooperates with cancellation at each snapshot chunk.
     static func artifact(_ release: OTARelease, from url: URL, allows: @Sendable @escaping (URL) -> Bool,
                          root: URL = FileManager.default.temporaryDirectory,
                          budget: TimeInterval = 120, idleTimeout: TimeInterval = 25, trustAnchor: Data? = nil,
@@ -110,7 +112,11 @@ public nonisolated enum OTADownload {
                 progress(Progress(received: release.artifactSize, total: release.artifactSize,
                                   bytesPerSecond: 0, verifying: true))
                 do {
-                    return try release.verifiedArtifact(copying: handle)
+                    return try release.verifiedArtifact(copying: handle) {
+                        try Task.checkCancellation()
+                    }
+                } catch let cancellation as CancellationError {
+                    throw cancellation
                 } catch {
                     let code: String
                     switch error {
