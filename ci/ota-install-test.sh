@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 source_app="$(cd "${1:?pass the bundled app}" && pwd)"
-scenario="${2:?pass startup or recovery}"
-case "$scenario" in startup|recovery) ;; *) exit 2 ;; esac
+scenario="${2:?pass startup, recovery or legacy}"
+case "$scenario" in startup|recovery|legacy) ;; *) exit 2 ;; esac
 alternate="$(cd "${3:?pass the alternate engine}" && pwd)"
 original_id="$(cat "$source_app/Contents/Resources/Install/engine-id")"
 alternate_id="$(cat "$alternate/engine-id")"
@@ -20,6 +20,7 @@ bounded() {
   python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
 }
 cleanup() {
+  if [ "${fixture_keychain:-}" ]; then security delete-keychain "$fixture_keychain" >/dev/null 2>&1 || true; fi
   if [ "${download_server_pid:-}" ]; then kill "$download_server_pid" 2>/dev/null || true; fi
   if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
   bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
@@ -97,6 +98,91 @@ stop_fixture_app() {
   return 1
 }
 
+if [ "$scenario" = legacy ]; then
+  legacy="$PWD/build/legacy-source"
+  test "$(git -C "$legacy" rev-parse HEAD)" = cc69afabe3e8e66dbe7c2c6962a2a714f4ea46b8
+  python3 ci/build-legacy-ota-fixture.py "$legacy" "$pin"
+  # Build with the release runner's normal mode mask. The test's private
+  # staging parent is still 0700, but the installed bundle must be readable.
+  (umask 022; bash "$legacy/tools/build-app.sh" "$alternate" "$work/old" MARKETING_VERSION=1.2.2 CURRENT_PROJECT_VERSION=100)
+  stage_app "$work/new/SwanBar.app" 1.2.3 101
+  legacy_app="$work/old/SwanBar.app"
+  new_app="$work/new/SwanBar.app"
+  legacy_binary_hash="$(shasum -a 256 "$legacy_app/Contents/MacOS/SwanBar" | cut -d ' ' -f 1)"
+  new_binary_hash="$(shasum -a 256 "$new_app/Contents/MacOS/SwanBar" | cut -d ' ' -f 1)"
+  test "$legacy_binary_hash" != "$new_binary_hash"
+  sudo /bin/bash "$legacy_app/Contents/Resources/Install/install.sh" "$legacy_app"
+  test "$(baseline)" = 100
+  cmp "$legacy_app/Contents/MacOS/SwanBar" "$app_bin"
+  cmp "$legacy_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  mkdir "$work/legacy-failure"
+  stage_app "$work/legacy-failure/SwanBar.app" 1.2.3 101
+  printf '%s\n' 'import Darwin' 'exit(1)' > "$work/legacy-fail.swift"
+  xcrun swiftc "$work/legacy-fail.swift" -o "$work/legacy-failure/SwanBar.app/Contents/MacOS/SwanBar"
+  codesign --force --sign - --options runtime "$work/legacy-failure/SwanBar.app"
+  release "$work/legacy-failure/SwanBar.app" 1.2.3 101 "$work/legacy-failed-request"
+  open -n -a "$installed" --args "--ota-ci-request=$work/legacy-failed-request"
+  for i in {1..240}; do
+    if [ -s "$work/legacy-failed-request/legacy-result" ]; then break; fi
+    sleep 0.5
+  done
+  grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"
+  test "$(baseline)" = 100
+  cmp "$legacy_app/Contents/MacOS/SwanBar" "$app_bin"
+  cmp "$legacy_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  test "$(readlink "$engine_root/current")" = "versions/$alternate_id"
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  for i in {1..60}; do
+    if ! pgrep -x SwanBar >/dev/null; then break; fi
+    sleep 0.25
+  done
+  ! pgrep -x SwanBar >/dev/null
+  echo "The legacy coordinator restored the exact v1.2.2 app, helper and engine after failed startup."
+  release "$new_app" 1.2.3 101 "$work/request"
+
+  # The app drives the legacy installer and terminates itself after its call
+  # returns. No CI signal stands in for the old Settings termination path.
+  open -n -a "$installed" --args "--ota-ci-request=$work/request"
+  for i in {1..240}; do
+    if [ -s "$work/request/legacy-result" ]; then break; fi
+    sleep 0.5
+  done
+  if ! grep -Fx committed "$work/request/legacy-result"; then
+    if [ -f "$work/request/legacy-result" ]; then cat "$work/request/legacy-result"; fi
+    sudo /usr/bin/log show --last 3m --style compact \
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+    exit 1
+  fi
+  predecessor="$(cat "$work/request/legacy-pid")"
+  for i in {1..60}; do
+    running="$(pgrep -x SwanBar || true)"
+    if [[ "$running" =~ ^[0-9]+$ ]] && [ "$running" != "$predecessor" ] &&
+       lsof -a -p "$running" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null; then break; fi
+    sleep 0.25
+  done
+  [[ "$running" =~ ^[0-9]+$ ]]
+  test "$running" != "$predecessor"
+  lsof -a -p "$running" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null
+  open -n -a "$installed"
+  sleep 1
+  for i in {1..60}; do
+    if [ "$(pgrep -x SwanBar || true)" = "$running" ]; then break; fi
+    sleep 0.25
+  done
+  test "$(pgrep -x SwanBar)" = "$running"
+  test "$(baseline)" = 101
+  cmp "$new_app/Contents/MacOS/SwanBar" "$app_bin"
+  cmp "$new_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  test "$(readlink "$engine_root/current")" = "versions/$original_id"
+  codesign --verify --deep --strict "$installed"
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  "$app_bin" --engine-status
+  "$app_bin" --helper-self-test
+  stop_fixture_app
+  echo "The v1.2.2 source fixture installed v1.2.3, exited through its app path, and left one successor."
+  exit 0
+fi
+
 # Use a distinct, valid icon representation for the predecessor and the failed
 # candidates so restoration cannot pass merely because fixture assets matched.
 fixture_icon="$work/alternate.icns"
@@ -161,12 +247,76 @@ xcrun swiftc SwanBar/OTARelease.swift SwanBar/OTAArchive.swift SwanBar/OTAApplic
 "$work/download-fixture" "http://127.0.0.1:$(cat "$work/download-port")/update.zip" "$work/request"
 kill "$download_server_pid"
 download_server_pid=
+profile_directory="$HOME/Library/Application Support/SwanBar"
+mkdir -p "$profile_directory"
+cat > "$work/profiles.json" <<'JSON'
+{"profiles":[{"id":"ota-fixture","displayName":"OTA fixture","connectionName":"swanbar-fixture","gateway":"192.0.2.1","xauthUsername":"fixture"}],"activeProfileID":"ota-fixture"}
+JSON
+cp "$work/profiles.json" "$profile_directory/profiles.json"
+# An isolated Keychain covers data preservation across actual replacement
+# and rollback. The updated app's login-Keychain ACL remains physical UAT.
+fixture_keychain="$work/ota-test.keychain"
+security create-keychain -p ota-fixture-only "$fixture_keychain"
+security unlock-keychain -p ota-fixture-only "$fixture_keychain"
+for kind in psk xauth-password; do
+  security add-generic-password -s com.swanbar.vpn -a "ota-fixture.$kind" \
+    -w "test-only-$kind" -T /usr/bin/security "$fixture_keychain"
+done
+assert_user_data() {
+  cmp "$work/profiles.json" "$profile_directory/profiles.json"
+  for kind in psk xauth-password; do
+    test "$(security find-generic-password -s com.swanbar.vpn -a "ota-fixture.$kind" \
+      -w "$fixture_keychain")" = "test-only-$kind"
+  done
+}
+await_only_app() {
+  local expected="$1" actual=""
+  for i in {1..40}; do
+    actual="$(pgrep -x SwanBar || true)"
+    if [ "$actual" = "$expected" ]; then return 0; fi
+    sleep 0.25
+  done
+  echo "Expected only SwanBar PID $expected; observed: $actual" >&2
+  sudo /usr/bin/log show --last 2m --style compact \
+    --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+  return 1
+}
+# Start the real predecessor before replacement and verify a repeated launch
+# does not create a second lasting GUI process.
+open -a "$installed"
+for i in {1..40}; do
+  predecessor_pid="$(pgrep -x SwanBar || true)"
+  if [[ "$predecessor_pid" =~ ^[0-9]+$ ]]; then break; fi
+  sleep 0.25
+done
+[[ "$predecessor_pid" =~ ^[0-9]+$ ]]
+sleep 1
+open -n -a "$installed"
+sleep 1
+await_only_app "$predecessor_pid"
+ps -o rss= -p "$predecessor_pid" | awk '{print "Predecessor app RSS (KiB): " $1}'
 if ! attempt "$work/request"; then
   stat -f '%Sp %N' "$installed" "$installed/Contents/MacOS" "$app_bin"
   sudo /usr/bin/log show --last 3m --style compact \
     --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
   exit 1
 fi
+# The successor must have acknowledged while the predecessor was alive.
+kill -0 "$predecessor_pid"
+# In production the predecessor terminates when its install call returns.
+kill -TERM "$predecessor_pid"
+for i in {1..60}; do
+  successor_pid="$(pgrep -x SwanBar || true)"
+  if [[ "$successor_pid" =~ ^[0-9]+$ ]] && [ "$successor_pid" != "$predecessor_pid" ]; then break; fi
+  sleep 0.25
+done
+[[ "$successor_pid" =~ ^[0-9]+$ ]]
+test "$successor_pid" != "$predecessor_pid"
+open -n -a "$installed"
+sleep 1
+await_only_app "$successor_pid"
+ps -o rss= -p "$successor_pid" | awk '{print "Successor app RSS (KiB): " $1}'
+assert_user_data
 test "$(baseline)" = 101
 cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
 test "$(readlink "$engine_root/current")" = "versions/$original_id"
@@ -174,6 +324,7 @@ sudo test ! -e "$engine_root/versions/$alternate_id"
 expected_engine_directory="$(stat -f '%d:%i' "$engine_root/versions/$original_id")"
 expected_engine="$(shasum -a 256 "$engine_root/current/libexec/ipsec/charon" | awk '{print $1}')"
 assert_restored_engine() {
+  assert_user_data
   cmp "$installed/$icon_path" "$work/new/SwanBar.app/$icon_path"
   codesign --verify --deep --strict "$installed"
   test "$(stat -f '%d:%i' "$engine_root/versions/$original_id")" = "$expected_engine_directory"
@@ -191,6 +342,28 @@ sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
 
 test_startup() {
   printf '%s\n' 'import Darwin' 'exit(1)' > "$work/fail.swift"
+  # Detect inconsistency using the actual installed application and root-owned
+  # identity record, then restore the fixture before any installation request.
+  trusted="/Library/SwanBar/config/trusted-client"
+  sudo cp -p "$trusted" "$work/trusted-original"
+  printf '%040d\n' 0 | sudo tee "$trusted" >/dev/null
+  mismatch_result=0
+  "$app_bin" --engine-status > "$work/trusted-mismatch" 2>&1 || mismatch_result=$?
+  sudo cp -p "$work/trusted-original" "$trusted"
+  test "$mismatch_result" = 1
+  grep -F "helper was set up for another build" "$work/trusted-mismatch"
+
+  # Swap whole inodes. Writing into a previously mapped signed executable
+  # invalidates the original vnode's code-signing state on macOS.
+  sudo install -o root -g wheel -m 755 "$source_app/Contents/Library/LaunchServices/$label.helper" "$privileged.mismatch-fixture"
+  sudo mv "$privileged" "$privileged.original-fixture"
+  sudo mv "$privileged.mismatch-fixture" "$privileged"
+  mismatch_result=0
+  "$app_bin" --engine-status > "$work/helper-mismatch" 2>&1 || mismatch_result=$?
+  sudo mv -f "$privileged.original-fixture" "$privileged"
+  test "$mismatch_result" = 1
+  grep -F "different helper" "$work/helper-mismatch"
+
   # The helper can be registered in launchd without answering XPC. A signed
   # candidate with that behavior must never be considered healthy.
   mkdir "$work/bad-helper"
@@ -237,6 +410,48 @@ test_startup() {
   assert_restored_engine
   sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
   "$app_bin" --helper-self-test
+  # An independent second verified update must come up with matching engine
+  # and helper without running standalone setup.
+  mkdir "$work/second"
+  stage_app "$work/second/SwanBar.app" 1.0.6 106 alternate
+  release "$work/second/SwanBar.app" 1.0.6 106 "$work/second-request"
+  # LaunchServices may retain the replaced bundle's URL after recovery.
+  # Confirm the executable exists and retry only stale-path/busy errors,
+  # as the production coordinator does for an authenticated bundle.
+  for launch_attempt in 1 2 3 4 5; do
+    test -x "$app_bin"
+    codesign --verify --deep --strict "$installed"
+    if open -n -a "$installed" >"$work/second-launch" 2>&1; then break; fi
+    cat "$work/second-launch" >&2
+    if [ "$launch_attempt" -eq 5 ] ||
+       ! grep -Eq 'NSPOSIXErrorDomain Code=(2|16) ' "$work/second-launch"; then exit 1; fi
+    sleep "$launch_attempt"
+  done
+  for i in {1..40}; do
+    crashing_pid="$(pgrep -x SwanBar || true)"
+    if [[ "$crashing_pid" =~ ^[0-9]+$ ]]; then break; fi
+    sleep 0.25
+  done
+  [[ "$crashing_pid" =~ ^[0-9]+$ ]]
+  attempt "$work/second-request" >"$work/second-install" 2>&1 &
+  second_installer=$!
+  for i in {1..150}; do
+    if [ -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then break; fi
+    kill -0 "$second_installer" 2>/dev/null || break
+    sleep 0.2
+  done
+  test -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  kill -KILL "$crashing_pid"
+  if ! wait "$second_installer"; then cat "$work/second-install"; exit 1; fi
+  test "$(baseline)" = 106
+  assert_user_data
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  test -z "$(sudo find /Library/SwanBar/updates -mindepth 1 -maxdepth 1 -type d -name 'ota-*' -print)"
+  test "$(readlink "$engine_root/current")" = "versions/$alternate_id"
+  "$app_bin" --engine-status
+  "$app_bin" --helper-self-test
+  stop_fixture_app
+
 }
 
 test_recovery() {
@@ -315,6 +530,9 @@ test_recovery() {
     # The installer owns the shared lock and may still be replacing files.
     # Kill its coordinator without stopping sudo or its job-control monitor.
     case "$(pending_phase)" in replacing|awaitingHealth) ;; *) return 1 ;; esac
+    # An ordinary launch of the production executable during replacement must
+    # exit without opening a status item or touching VPN state.
+    for i in 1 2; do bounded "$source_app/Contents/MacOS/SwanBar"; done
     if bounded sudo -n "$privileged" --ota-install "$work/interruption-request" > "$work/concurrent-refused" 2>&1; then
       echo "A second OTA coordinator entered the pending transaction." >&2
       return 1

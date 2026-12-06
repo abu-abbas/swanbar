@@ -31,6 +31,13 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
         return result.exitCode == 0 && result.stdout.contains("ESTABLISHED")
     }
 
+    /// Cleanup needs a positive answer that no SA is established. A VICI
+    /// failure must not turn into permission to stop a potentially active VPN.
+    private func hasEstablishedSession() throws -> Bool {
+        guard EngineManager.isCharonRunning() else { return false }
+        return try EngineManager.swanctlChecked(["--list-sas"]).contains("ESTABLISHED")
+    }
+
     // MARK: - On-demand lifetime
 
     /// launchd starts the helper when the app connects to it. Once no app is connected and
@@ -77,7 +84,7 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
         // The installer owns engine and resolver state while replacing the app.
         // Idle shutdown can exit without mutating that state.
         guard let lease = try? EngineManager.acquireInstallationLock() else { exit(0) }
-        if EngineManager.isCharonRunning(), !isEstablished(nil) {
+        if EngineManager.isCharonRunning(), (try? hasEstablishedSession()) == false {
             _ = try? EngineManager.stopCharon()
             _ = splitDNS.removeAll()
         }
@@ -116,6 +123,9 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
                 try OTAReplacement.confirmStartup(id)
                 reply(nil)
             } catch {
+                // This stays in the authenticated reply. The public log carries
+                // a fixed stage and does not include paths or installer output.
+                NSLog("SwanBar OTA: startup check failed.")
                 reply("\(error)")
             }
         }
@@ -135,6 +145,9 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
                 let profile = try JSONDecoder().decode(VPNProfile.self, from: profileData)
                 guard self.isValidConnectionName(profile.connectionName) else {
                     throw HelperFailure("Invalid connection name")
+                }
+                guard try !self.hasEstablishedSession() else {
+                    throw HelperFailure("An existing VPN session is active. Disconnect it before connecting again.")
                 }
                 // Same validation and escaping as before, now done on the root side.
                 let config = try SwanctlConfigRenderer.render(profile: profile, psk: psk, xauthPassword: xauthPassword)
@@ -265,8 +278,13 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
                 return
             }
             // Never tear down a tunnel that's still up; the app may just have lost track.
-            guard !self.isEstablished(nil) else {
-                reply(nil)
+            do {
+                guard try !self.hasEstablishedSession() else {
+                    reply("An existing VPN session is active and was left alone.")
+                    return
+                }
+            } catch {
+                reply("Could not verify the existing VPN session. It was left alone.")
                 return
             }
             var problems: [String] = []

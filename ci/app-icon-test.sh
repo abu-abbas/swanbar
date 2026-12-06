@@ -1,5 +1,6 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "App icon validation failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 app="$(cd "${1:?pass built SwanBar.app}" && pwd)"
 python3 ci/check-icon-catalog.py
 python3 tools/make_app_icon.py --check-geometry
@@ -24,7 +25,15 @@ check_bundle() {
 check_bundle "$app"
 mkdir "$scratch/staging" "$scratch/mount"
 ditto "$app" "$scratch/staging/SwanBar.app"
-hdiutil create -quiet -srcfolder "$scratch/staging" -fs HFS+ -format UDZO "$scratch/test.dmg"
+# The hosted macOS disk-image service can fail to create a scratch
+# image transiently. Retry only creation, and preserve validation failures.
+for attempt in 1 2 3; do
+    if hdiutil create -srcfolder "$scratch/staging" -fs HFS+ -format UDZO -ov "$scratch/test.dmg"; then
+        break
+    fi
+    if [ "$attempt" -eq 3 ]; then exit 1; fi
+    sleep "$attempt"
+done
 hdiutil attach -quiet -readonly -nobrowse -mountpoint "$scratch/mount" "$scratch/test.dmg"
 mounted=true
 check_bundle "$scratch/mount/SwanBar.app"
