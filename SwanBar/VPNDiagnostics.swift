@@ -182,7 +182,8 @@ nonisolated enum VPNDiagnostics {
             created = true
             let payload = temporary.appendingPathComponent("sample")
             try Data(repeating: 0, count: 1_048_576).write(to: payload, options: .withoutOverwriting)
-            arguments += ["--upload-file", payload.path, "--write-out", "%{http_code} %{size_upload} %{speed_upload}"]
+            arguments += ["--request", "PUT", "--header", "Content-Type: application/octet-stream",
+                          "--data-binary", "@\(payload.path)", "--write-out", "%{http_code} %{size_upload} %{speed_upload}"]
         } else {
             arguments += ["--range", "0-\(limit - 1)", "--write-out", "%{http_code} %{size_download} %{speed_download}"]
         }

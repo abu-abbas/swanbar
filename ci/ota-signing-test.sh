@@ -20,6 +20,9 @@ app, archive = sys.argv[1:]
 icon = Path("Contents/Resources/AppIcon.icns")
 with zipfile.ZipFile(archive) as package:
     assert package.read(f"SwanBar.app/{icon}") == (Path(app) / icon).read_bytes()
+    catalog = Path("Contents/Resources/Assets.car")
+    if (Path(app) / catalog).is_file():
+        assert package.read(f"SwanBar.app/{catalog}") == (Path(app) / catalog).read_bytes()
 PYTHON
 printf '%s\n' 'OTA CI signing fixture' > "$fixture/notes.txt"
 

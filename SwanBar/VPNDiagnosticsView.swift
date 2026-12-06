@@ -60,13 +60,17 @@ struct VPNDiagnosticsView: View {
                 if !upload {
                     Stepper("Byte limit: \(mebibytes) MiB", value: $mebibytes, in: 1...8)
                 }
-                Text(upload ? "Uploads a generated 1 MiB sample. The destination must accept PUT."
+                Text(upload ? "Uploads a generated 1 MiB sample to an endpoint you authorize for PUT."
                             : "Download route attribution is unverified.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button(upload ? "Test Upload…" : "Test Download…") { confirmTransfer = true }
                     .disabled(task != nil || VPNDiagnostics.throughputURL(endpoint) == nil
                               || vpn.state == .connecting || vpn.state == .disconnecting)
+                    .confirmationDialog(upload ? "Upload a 1 MiB sample to this endpoint?" : "Download from this endpoint?",
+                                        isPresented: $confirmTransfer) {
+                        Button(upload ? "Start Upload" : "Start Download", action: throughput)
+                    }
             }
             Section("Local History") {
                 if !history.isEmpty {
@@ -96,9 +100,6 @@ struct VPNDiagnosticsView: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 560, minHeight: 480)
-        .confirmationDialog(upload ? "Upload a 1 MiB sample to this endpoint?" : "Download from this endpoint?", isPresented: $confirmTransfer) {
-            Button(upload ? "Start Upload" : "Start Download", action: throughput)
-        }
         .confirmationDialog("Delete the local diagnostic history?", isPresented: $confirmClear) {
             Button("Delete History", role: .destructive) {
                 historyData = Data()
@@ -137,7 +138,7 @@ struct VPNDiagnosticsView: View {
     }
 
     private func start(test: String, _ operation: @escaping @MainActor () async throws -> DiagnosticReport) {
-        guard task == nil else { return }
+        guard task == nil, vpn.state != .connecting, vpn.state != .disconnecting else { return }
         let profileID = vpn.activeProfileID
         message = "Running \(test.lowercased())…"
         task = Task {

@@ -28,3 +28,6 @@ hdiutil attach -quiet -readonly -nobrowse -mountpoint "$scratch/mount" "$scratch
 mounted=true
 check_bundle "$scratch/mount/SwanBar.app"
 cmp "$app/Contents/Resources/AppIcon.icns" "$scratch/mount/SwanBar.app/Contents/Resources/AppIcon.icns"
+if [ -f "$app/Contents/Resources/Assets.car" ]; then
+    cmp "$app/Contents/Resources/Assets.car" "$scratch/mount/SwanBar.app/Contents/Resources/Assets.car"
+fi
