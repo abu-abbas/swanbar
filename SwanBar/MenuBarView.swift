@@ -23,6 +23,12 @@ struct MenuBarView: View {
             if let credentialProblem = viewModel.credentialAccessMessage {
                 Text(credentialProblem).font(.caption).textSelection(.enabled)
             }
+            if let updateRecovery = viewModel.updateRecoveryMessage {
+                Text(updateRecovery).font(.caption).textSelection(.enabled)
+                if !viewModel.recoveringFromUpdate {
+                    Button("Retry Helper Connection") { viewModel.retryRecoveryAfterFailedUpdate() }
+                }
+            }
             if let recovery = viewModel.sessionRecoveryMessage {
                 Text(recovery).font(.caption).textSelection(.enabled)
                 Button("Retry Session Recovery") { viewModel.adoptExistingTunnel() }

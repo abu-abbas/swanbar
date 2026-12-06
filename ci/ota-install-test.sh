@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 source_app="$(cd "${1:?pass the bundled app}" && pwd)"
-scenario="${2:?pass startup, recovery or legacy}"
-case "$scenario" in startup|recovery|legacy) ;; *) exit 2 ;; esac
+scenario="${2:?pass startup, recovery, gatekeeper or legacy}"
+case "$scenario" in startup|recovery|gatekeeper|legacy) ;; *) exit 2 ;; esac
 alternate="$(cd "${3:?pass the alternate engine}" && pwd)"
 original_id="$(cat "$source_app/Contents/Resources/Install/engine-id")"
 alternate_id="$(cat "$alternate/engine-id")"
@@ -21,6 +21,7 @@ bounded() {
 }
 cleanup() {
   if [ "${fixture_keychain:-}" ]; then security delete-keychain "$fixture_keychain" >/dev/null 2>&1 || true; fi
+  if [ "${lease_holder_pid:-}" ]; then kill "$lease_holder_pid" 2>/dev/null || true; fi
   if [ "${download_server_pid:-}" ]; then kill "$download_server_pid" 2>/dev/null || true; fi
   if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
   bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
@@ -301,6 +302,15 @@ if ! attempt "$work/request"; then
     --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
   exit 1
 fi
+# The coordinator installs the authenticated candidate without quarantine,
+# so Gatekeeper does not ask the user to approve a build that root verified.
+assert_no_quarantine() {
+  if xattr -rl "$installed" | grep -F com.apple.quarantine; then
+    echo "The OTA-installed application carries quarantine." >&2
+    return 1
+  fi
+}
+assert_no_quarantine
 # The successor must have acknowledged while the predecessor was alive.
 kill -0 "$predecessor_pid"
 # In production the predecessor terminates when its install call returns.
@@ -403,9 +413,33 @@ test_startup() {
   codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
   replace_fixture_icon "$work/broken/SwanBar.app"
   release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
+  # A real predecessor process connects to the helper before the update and
+  # keeps running from its replaced bundle. After rollback it must reconnect
+  # itself, as the app does, without a restart, setup or credentials.
+  mkfifo "$work/recovery-gate"
+  "$app_bin" --post-update-recovery < "$work/recovery-gate" > "$work/recovery-check" 2>&1 &
+  recovery_check=$!
+  exec 7> "$work/recovery-gate"
+  for i in {1..80}; do
+    if grep -Fxq connected "$work/recovery-check"; then break; fi
+    kill -0 "$recovery_check" 2>/dev/null || break
+    sleep 0.25
+  done
+  if ! grep -Fxq connected "$work/recovery-check"; then cat "$work/recovery-check"; exit 1; fi
   if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
   cat "$work/failed-startup"
   grep -E "launchctl asuser failed|did not confirm successful startup" "$work/failed-startup"
+  exec 7>&-
+  recovery_result=0
+  wait "$recovery_check" || recovery_result=$?
+  cat "$work/recovery-check"
+  if [ "$recovery_result" != 0 ]; then
+    sudo /usr/bin/log show --last 3m --style compact \
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar"' || true
+    exit 1
+  fi
+  grep -E '^recovery: recovered\(attempt: [0-9]+\)$' "$work/recovery-check"
+  echo "The predecessor process reconnected to the helper after rollback without a restart."
   test "$(baseline)" = 101
   assert_restored_engine
   sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
@@ -625,7 +659,83 @@ test_recovery() {
   echo "The normal helper resumed committed engine pruning after confirmed deregistration."
 }
 
+# Simulated Gatekeeper: macOS refusing the coordinated launch is modelled by
+# holding the successor's handover lease, so the app started with the
+# transaction argument exits without confirming, as a blocked launch would.
+# Physical Gatekeeper assessment is covered by docs/ota-gatekeeper-uat.md.
+test_gatekeeper() {
+  pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
+  mkdir "$work/gatekeeper"
+  stage_app "$work/gatekeeper/SwanBar.app" 1.0.7 107
+  release "$work/gatekeeper/SwanBar.app" 1.0.7 107 "$work/gatekeeper-request"
+  lease_dir="$(getconf DARWIN_USER_TEMP_DIR)"
+  python3 -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").write("held\n")
+time.sleep(600)
+' "${lease_dir%/}/io.github.abu-abbas.SwanBar.handover.lock" "$work/lease-held" &
+  lease_holder_pid=$!
+  for i in {1..40}; do
+    if [ -s "$work/lease-held" ]; then break; fi
+    sleep 0.25
+  done
+  test -s "$work/lease-held"
+  attempt "$work/gatekeeper-request" > "$work/gatekeeper-install" 2>&1 &
+  gatekeeper_installer=$!
+  for i in {1..150}; do
+    if [ "$(pending_phase)" = awaitingHealth ]; then break; fi
+    kill -0 "$gatekeeper_installer" 2>/dev/null || break
+    sleep 0.2
+  done
+  if [ "$(pending_phase)" != awaitingHealth ]; then cat "$work/gatekeeper-install"; exit 1; fi
+  assert_no_quarantine
+  # The coordinated launch could not take its turn and left no process.
+  for i in {1..60}; do
+    if ! pgrep -x SwanBar >/dev/null; then break; fi
+    sleep 0.25
+  done
+  ! pgrep -x SwanBar >/dev/null
+  test "$(pending_phase)" = awaitingHealth
+  # A launch of another build outside Applications must not confirm.
+  bounded "$work/old/SwanBar.app/Contents/MacOS/SwanBar" || true
+  test "$(pending_phase)" = awaitingHealth
+  kill "$lease_holder_pid"
+  wait "$lease_holder_pid" 2>/dev/null || true
+  lease_holder_pid=
+  # The user opens the approved app from Applications with no arguments.
+  open -a "$installed"
+  if ! wait "$gatekeeper_installer"; then
+    cat "$work/gatekeeper-install"
+    sudo /usr/bin/log show --last 3m --style compact \
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+    exit 1
+  fi
+  test "$(baseline)" = 107
+  test -z "$(pending_phase)"
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  cmp "$work/gatekeeper/SwanBar.app/Contents/MacOS/SwanBar" "$app_bin"
+  assert_no_quarantine
+  assert_user_data
+  for i in {1..60}; do
+    confirmed_pid="$(pgrep -x SwanBar || true)"
+    if [[ "$confirmed_pid" =~ ^[0-9]+$ ]] &&
+       lsof -a -p "$confirmed_pid" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null; then break; fi
+    sleep 0.25
+  done
+  [[ "$confirmed_pid" =~ ^[0-9]+$ ]]
+  open -n -a "$installed"
+  sleep 1
+  await_only_app "$confirmed_pid"
+  "$app_bin" --engine-status
+  "$app_bin" --helper-self-test
+  stop_fixture_app
+  echo "A blocked coordinated launch was confirmed by opening SwanBar from Applications without arguments."
+}
+
 case "$scenario" in
   startup) test_startup ;;
   recovery) test_recovery ;;
+  gatekeeper) test_gatekeeper ;;
 esac

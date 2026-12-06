@@ -23,13 +23,42 @@ private final class AppLifecycle {
         return lease != nil
     }
 
+    private enum Handover {
+        /// Launched by the root coordinator with the transaction nonce.
+        case transaction(UUID)
+        /// Opened by the user while an OTA transaction waits for startup,
+        /// for example after macOS asked for Open Anyway. The helper accepts
+        /// it only from the authenticated candidate and the user who
+        /// authorized the update.
+        case pendingTransaction
+        /// Coordinated relaunch from Applications after setup or recovery.
+        case setupRelaunch
+
+        var confirmsUpdate: Bool {
+            if case .setupRelaunch = self { false } else { true }
+        }
+    }
+
+    private static func isInstalledBundle(_ bundle: URL) -> Bool {
+        let path = bundle.resolvingSymlinksInPath()
+        let installedPath = URL(fileURLWithPath: PrivilegedPaths.installedApp).resolvingSymlinksInPath()
+        // LaunchServices can start the authenticated app from a translocated
+        // read-only image. Path alone does not authenticate it: the helper
+        // still requires the installed CDHash and the transaction owner.
+        return path.path == installedPath.path ||
+            (path.pathComponents.contains("AppTranslocation") && path.lastPathComponent == installedPath.lastPathComponent)
+    }
+
     func start() {
         if let argument = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--ota-startup=") }) {
             guard let id = UUID(uuidString: String(argument.dropFirst("--ota-startup=".count))) else { exit(1) }
-            DispatchQueue.main.async { Task { await self.completeHandover(id) } }
+            DispatchQueue.main.async { Task { await self.completeHandover(.transaction(id)) } }
         } else if CommandLine.arguments.contains("--setup-relaunch"),
                   Bundle.main.bundleURL.path == PrivilegedPaths.installedApp {
-            DispatchQueue.main.async { Task { await self.completeHandover(nil) } }
+            DispatchQueue.main.async { Task { await self.completeHandover(.setupRelaunch) } }
+        } else if FileManager.default.fileExists(atPath: Self.recoveryJob),
+                  Self.isInstalledBundle(Bundle.main.bundleURL) {
+            DispatchQueue.main.async { Task { await self.completeHandover(.pendingTransaction) } }
         } else {
             do {
                 guard let launchGate = try AppInstanceLease.acquire(purpose: .handover) else { exit(0) }
@@ -44,7 +73,7 @@ private final class AppLifecycle {
     // The successor can authenticate and confirm engine health while the
     // predecessor is still waiting for the installer. It has no status item,
     // view model, or VPN operations until the predecessor exits.
-    private func completeHandover(_ id: UUID?) async {
+    private func completeHandover(_ mode: Handover) async {
         let identifier = PrivilegedPaths.appBundleIdentifier
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let predecessors = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
@@ -58,19 +87,21 @@ private final class AppLifecycle {
                 return
             }
             defer { withExtendedLifetime(handover) {} }
-            if let id {
-                let path = Bundle.main.bundleURL.resolvingSymlinksInPath()
-                let installedPath = URL(fileURLWithPath: PrivilegedPaths.installedApp).resolvingSymlinksInPath()
-                // LaunchServices can start the authenticated app from a
-                // translocated read-only image. Path alone does not authenticate
-                // it: the helper still requires the installed CDHash and nonce.
-                guard path.path == installedPath.path ||
-                        (path.pathComponents.contains("AppTranslocation") && path.lastPathComponent == installedPath.lastPathComponent) else {
+            if mode.confirmsUpdate {
+                guard Self.isInstalledBundle(Bundle.main.bundleURL) else {
                     logger.error("OTA candidate launched outside Applications or App Translocation.")
                     throw CocoaError(.fileReadNoPermission)
                 }
                 do {
-                    try await HelperClient.shared.confirmOTAStartup(id)
+                    switch mode {
+                    case .transaction(let id):
+                        try await HelperClient.shared.confirmOTAStartup(id)
+                    case .pendingTransaction:
+                        try await HelperClient.shared.confirmPendingOTAStartup()
+                        logger.notice("Confirmed the pending OTA startup without a launch argument.")
+                    case .setupRelaunch:
+                        break
+                    }
                 } catch {
                     logger.error("The trusted helper rejected startup confirmation: \(String(describing: error), privacy: .private)")
                     throw error
@@ -80,11 +111,11 @@ private final class AppLifecycle {
             let deadline = ContinuousClock.now.advanced(by: .seconds(90))
             while ContinuousClock.now < deadline {
                 if predecessors.allSatisfy(\.isTerminated), try claimUI() {
-                    if id != nil, EngineSetup.state() != .ready {
+                    if mode.confirmsUpdate, EngineSetup.state() != .ready {
                         logger.error("OTA component verification failed after handover.")
                         throw CocoaError(.fileReadNoPermission)
                     }
-                    completedUpdate = id != nil
+                    completedUpdate = mode.confirmsUpdate
                     viewModel = VPNViewModel()
                     return
                 }

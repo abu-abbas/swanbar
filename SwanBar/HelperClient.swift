@@ -92,6 +92,14 @@ nonisolated final class HelperClient: @unchecked Sendable {
         }
     }
 
+    func confirmPendingOTAStartup() async throws {
+        try await call(timeout: 55) { (helper: SwanBarHelperProtocol, finish: @escaping (Result<Void, Error>) -> Void) in
+            helper.confirmPendingOTAStartup { error in
+                finish(Result { try Self.check(error) })
+            }
+        }
+    }
+
     func connect(profile: VPNProfile, psk: String, xauthPassword: String) async throws -> [String] {
         let data = try JSONEncoder().encode(profile)
         return try await call { helper, finish in

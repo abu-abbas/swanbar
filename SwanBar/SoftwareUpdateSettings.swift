@@ -152,6 +152,10 @@ struct SoftwareUpdateSettings: View {
             let result = await Task.detached {
                 Result { try EngineSetup.installUpdate(candidate, snapshot: snapshot) }
             }.value
+            if case .failure = result {
+                // Whatever failed, re-verify and reconnect before Connect returns.
+                vpn.beginRecoveryAfterFailedUpdate()
+            }
             try result.get()
             status = "Relaunching SwanBar…"
             NSApp.terminate(nil)
@@ -167,7 +171,7 @@ struct SoftwareUpdateSettings: View {
         if let installation = error as? EngineSetup.InstallError {
             switch installation {
             case .rollbackFailed: return "Recovery is pending. SwanBar kept recovery files. Contact support before retrying."
-            default: return "Installation or relaunch failed. If macOS blocked startup, wait for recovery and reopen SwanBar from Applications. Use Open Anyway only for the expected SwanBar build."
+            default: return "Installation or startup confirmation failed and the previous version was restored. SwanBar reconnects to its helper automatically. If updating keeps failing, install the DMG from the official GitHub release."
             }
         }
         let raw = error as NSError

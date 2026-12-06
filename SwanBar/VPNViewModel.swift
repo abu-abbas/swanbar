@@ -6,6 +6,7 @@
 import Foundation
 import Observation
 import AppKit
+import OSLog
 
 enum VPNConnectionState: Equatable {
     case disconnected
@@ -67,12 +68,17 @@ final class VPNViewModel {
     nonisolated static let lookUpPublicIPKey = "lookUpPublicIP"
 
     var otaInstallationInProgress = false
+    /// Set from a failed OTA installation until the helper has accepted a fresh,
+    /// verified connection from this process. Connect stays unavailable meanwhile.
+    private(set) var updateRecoveryMessage: String?
+    private(set) var recoveringFromUpdate = false
     private(set) var sessionRecoveryMessage: String?
     private(set) var credentialAccessMessage: String?
     private(set) var reconcilingSession = true
 
     var canConnect: Bool {
         engineState == .ready && !reconcilingSession && sessionRecoveryMessage == nil && !otaInstallationInProgress
+            && updateRecoveryMessage == nil && !recoveringFromUpdate
     }
 
     private let maxSamples = 60
@@ -308,6 +314,66 @@ final class VPNViewModel {
         }
     }
 
+    // MARK: - Recovery after a failed OTA installation
+
+    /// Called synchronously when the installer returns an error, so Connect never
+    /// becomes available between the failure and the recovery check.
+    func beginRecoveryAfterFailedUpdate() {
+        guard !recoveringFromUpdate else { return }
+        recoveringFromUpdate = true
+        updateRecoveryMessage = "Reconnecting to SwanBar’s helper after the update was rolled back…"
+        Task { await recoverAfterFailedUpdate() }
+    }
+
+    func retryRecoveryAfterFailedUpdate() {
+        guard updateRecoveryMessage != nil else { return }
+        beginRecoveryAfterFailedUpdate()
+    }
+
+    private func recoverAfterFailedUpdate() async {
+        let logger = Logger(subsystem: PrivilegedPaths.appBundleIdentifier, category: "OTARecovery")
+        let recovery = OTAPostRollbackRecovery.live()
+        let outcome: OTAPostRollbackRecovery.Outcome
+        do {
+            outcome = try await Task.detached(priority: .userInitiated) { try await recovery.run() }.value
+        } catch {
+            recoveringFromUpdate = false
+            updateRecoveryMessage = "Reconnection to SwanBar’s helper was interrupted. Retry before connecting."
+            return
+        }
+        switch outcome {
+        case .recovered(let attempt):
+            logger.notice("Post-rollback helper connection verified on fresh connection attempt \(attempt, privacy: .public).")
+            helperStatus = try? await controller.helperStatus()
+            await refreshEngineState()
+            recoveringFromUpdate = false
+            guard engineState == .ready else {
+                updateRecoveryMessage = "SwanBar’s helper and engine no longer match this build. Set up the VPN engine again."
+                return
+            }
+            updateRecoveryMessage = nil
+            if lastErrorMessage?.contains("helper") == true { lastErrorMessage = nil }
+            // Session reconciliation is the same path as a cold start.
+            adoptExistingTunnel()
+        case .recoveryPending:
+            logger.error("Post-rollback recovery job is still present after the wait limit.")
+            recoveringFromUpdate = false
+            updateRecoveryMessage = "SwanBar is still restoring the previous version. Retry in a moment."
+        case .identityMismatch(let problem):
+            logger.error("Post-rollback identity mismatch: \(problem, privacy: .public)")
+            recoveringFromUpdate = false
+            await refreshEngineState()
+            updateRecoveryMessage = problem + " Reinstall SwanBar from the official DMG."
+        case .relaunchRequired:
+            // Installed app, trusted CDHash and helper all match this build, yet
+            // fresh connections are refused: only a new process can recover.
+            logger.error("Fresh helper connections were refused with matching identity. Relaunching from Applications.")
+            updateRecoveryMessage = "Reopening SwanBar to reconnect to its helper…"
+            await relaunchForUpdateRecovery()
+            recoveringFromUpdate = false
+        }
+    }
+
     func fetchHelperStatus() async throws -> HelperStatus {
         try await controller.helperStatus()
     }
@@ -327,6 +393,22 @@ final class VPNViewModel {
             } catch {
                 engineMessage = "Engine check failed: \(error)"
             }
+        }
+    }
+
+    /// Uses the same coordinated handover as engine setup: the new process takes
+    /// the handover lease, waits for this one to exit, then claims the UI lease,
+    /// so Finder, Dock or repeated launches cannot leave two active instances.
+    private func relaunchForUpdateRecovery() async {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = ["--setup-relaunch"]
+        do {
+            _ = try await NSWorkspace.shared.openApplication(
+                at: URL(fileURLWithPath: PrivilegedPaths.installedApp, isDirectory: true), configuration: configuration)
+            NSApp.terminate(nil)
+        } catch {
+            updateRecoveryMessage = "SwanBar couldn’t reopen itself. Quit SwanBar and open it again from Applications."
         }
     }
 

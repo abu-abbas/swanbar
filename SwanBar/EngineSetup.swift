@@ -177,6 +177,27 @@ nonisolated enum EngineSetup {
         }
     }
 
+    /// After a failed OTA transaction has been restored: is what Applications and the
+    /// helper trust exactly this running build? A mismatch cannot be fixed by
+    /// reconnecting or reopening, so recovery stops there.
+    static func postRollbackIdentityProblem() -> String? {
+        if case .needsInstall(let reason) = state() { return reason }
+        guard let own = ownCDHash() else { return "SwanBar couldn’t read its own code signature." }
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: PrivilegedPaths.installedApp) as CFURL, [], &code) == errSecSuccess,
+              let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dictionary = info as? [String: Any],
+              let unique = dictionary[kSecCodeInfoUnique as String] as? Data else {
+            return "SwanBar couldn’t read the signature of the app in Applications."
+        }
+        guard unique.map({ String(format: "%02x", $0) }).joined() == own else {
+            return "Applications holds a different SwanBar build from the one running."
+        }
+        return nil
+    }
+
     // MARK: - Helpers
 
     static func ownCDHash() -> String? {
