@@ -415,7 +415,18 @@ test_startup() {
   mkdir "$work/second"
   stage_app "$work/second/SwanBar.app" 1.0.6 106 alternate
   release "$work/second/SwanBar.app" 1.0.6 106 "$work/second-request"
-  open -a "$installed"
+  # LaunchServices may retain the replaced bundle's URL after recovery.
+  # Confirm the executable exists and retry only stale-path/busy errors,
+  # as the production coordinator does for an authenticated bundle.
+  for launch_attempt in 1 2 3 4 5; do
+    test -x "$app_bin"
+    codesign --verify --deep --strict "$installed"
+    if open -n -a "$installed" >"$work/second-launch" 2>&1; then break; fi
+    cat "$work/second-launch" >&2
+    if [ "$launch_attempt" -eq 5 ] ||
+       ! grep -Eq 'NSPOSIXErrorDomain Code=(2|16) ' "$work/second-launch"; then exit 1; fi
+    sleep "$launch_attempt"
+  done
   for i in {1..40}; do
     crashing_pid="$(pgrep -x SwanBar || true)"
     if [[ "$crashing_pid" =~ ^[0-9]+$ ]]; then break; fi
