@@ -21,3 +21,15 @@ If an icon is temporarily stale, record the surface and whether reopening that
 surface or relaunching SwanBar refreshed it. Verify the installed bundle path and
 signature before attributing the symptom to the OS. Keep the bundle intact and
 leave macOS system caches and processes alone.
+
+## Artwork review
+
+The [SVG master](../branding/SwanMark.svg) contains the shared cubic Bézier
+contours. The asset generator uses the same paths to create the native icon
+catalog and SwiftUI menu bar mark. Use `python3 tools/make_app_icon.py` with
+Inkscape and Pillow to regenerate both. CI checks catalog dimensions and
+compares the generated Swift paths with the master.
+
+The [Light preview](branding/swanbar-light-preview.png) and
+[Dark preview](branding/swanbar-dark-preview.png) show the 1024, 512, 128, 32
+and 16 pixel renditions. The two smallest sizes also have pixel enlargements.

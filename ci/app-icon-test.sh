@@ -2,6 +2,7 @@
 set -euo pipefail
 app="$(cd "${1:?pass built SwanBar.app}" && pwd)"
 python3 ci/check-icon-catalog.py
+python3 tools/make_app_icon.py --check-geometry
 scratch="$(mktemp -d)"
 mounted=false
 cleanup() {
