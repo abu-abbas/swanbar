@@ -256,11 +256,14 @@ test_startup() {
   test "$mismatch_result" = 1
   grep -F "helper was set up for another build" "$work/trusted-mismatch"
 
-  sudo cp -p "$privileged" "$work/helper-original"
-  sudo cp "$source_app/Contents/Library/LaunchServices/$label.helper" "$privileged"
+  # Swap whole inodes. Writing into a previously mapped signed executable
+  # invalidates the original vnode's code-signing state on macOS.
+  sudo install -o root -g wheel -m 755 "$source_app/Contents/Library/LaunchServices/$label.helper" "$privileged.mismatch-fixture"
+  sudo mv "$privileged" "$privileged.original-fixture"
+  sudo mv "$privileged.mismatch-fixture" "$privileged"
   mismatch_result=0
   "$app_bin" --engine-status > "$work/helper-mismatch" 2>&1 || mismatch_result=$?
-  sudo cp -p "$work/helper-original" "$privileged"
+  sudo mv -f "$privileged.original-fixture" "$privileged"
   test "$mismatch_result" = 1
   grep -F "different helper" "$work/helper-mismatch"
 
