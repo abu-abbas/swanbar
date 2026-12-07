@@ -27,7 +27,7 @@ For **Settings** (480 pt wide, initial 630 pt, minimum 400 pt) and **VPN Diagnos
 
 ## Settings and Diagnostics (P1)
 
-- Settings groups: Profiles, Privacy & Appearance, Software Update, VPN Engine (Details collapses).
+- Settings groups: Profiles, Privacy & Appearance, Software Update, VPN Engine (status on the left with Check Engine and Reinstall… on the right, then Engine and Version rows; the check or setup output appears below them only after one runs).
 - Appearance: System, Light and Dark each apply at once and persist after relaunch.
 - Add/Edit Profile: fields, order, validation and actions unchanged (it now uses the 480 pt Settings width).
 - Diagnostics pages: Overview, Connectivity, Throughput, History, Export. Metrics that were not measured read "Not measured", never 0. Throughput still needs the endpoint and confirmation and never runs by itself.
