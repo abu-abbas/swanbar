@@ -22,7 +22,7 @@ jobs:
       - name: Render
         run: |
           mkdir -p build/snapshots
-          SWANBAR_SNAPSHOT_DIR="$PWD/build/snapshots" timeout 600 build/dd/Build/Products/Debug/SwanBar.app/Contents/MacOS/SwanBar || echo "exit $?"
+          SWANBAR_SNAPSHOT_DIR="$PWD/build/snapshots" perl -e "alarm 600; exec @ARGV" build/dd/Build/Products/Debug/SwanBar.app/Contents/MacOS/SwanBar || echo "exit $?"
           ls -la build/snapshots
           cat build/snapshots/checks.txt || true
       - uses: actions/upload-artifact@v6
