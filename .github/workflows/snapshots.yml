@@ -3,7 +3,7 @@ on:
   push:
     branches: ['snapshots/**']
 permissions:
-  contents: read
+  contents: write
 jobs:
   snapshots:
     runs-on: xcode-27
@@ -30,3 +30,18 @@ jobs:
           name: snapshots
           path: build/snapshots
           retention-days: 7
+      - name: Publish to screenshots branch
+        run: |
+          set -e
+          out="$RUNNER_TEMP/shots"
+          mkdir -p "$out"
+          cp build/snapshots/* "$out/"
+          cd "$out"
+          git init -q -b design/v1.3.0-pr18-screenshots
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "UI v1.3.0 screenshots for PR #18 (fixture data, offscreen runner window)"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:design/v1.3.0-pr18-screenshots
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
