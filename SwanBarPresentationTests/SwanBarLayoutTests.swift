@@ -124,3 +124,39 @@ final class DiagnosticsSelectionTests: XCTestCase {
         XCTAssertNil(DiagnosticsSelection.visible(on: .export, entries: [], profileID: "office", selectedID: nil))
     }
 }
+
+final class WindowPresenceLedgerTests: XCTestCase {
+    func testDockStaysWhileAnyWindowIsOpen() {
+        var ledger = WindowPresenceLedger<String>()
+        XCTAssertFalse(ledger.showsInDock)
+        ledger.shown("settings")
+        ledger.shown("diagnostics")
+        ledger.closed("settings")
+        XCTAssertTrue(ledger.showsInDock, "Diagnostics is still open")
+        ledger.closed("diagnostics")
+        XCTAssertFalse(ledger.showsInDock)
+    }
+
+    func testRepeatedEventsAndReopeningCountOnce() {
+        var ledger = WindowPresenceLedger<String>()
+        ledger.shown("settings")
+        ledger.shown("settings") // becomes key again, e.g. after restore from the Dock
+        ledger.closed("settings")
+        XCTAssertFalse(ledger.showsInDock)
+        ledger.closed("settings") // close and dismantle both report it
+        ledger.closed("unknown")
+        XCTAssertFalse(ledger.showsInDock)
+        ledger.shown("settings") // reopened
+        XCTAssertTrue(ledger.showsInDock)
+    }
+
+    func testWindowsGoneWithoutCloseLeaveNoDockIcon() {
+        var ledger = WindowPresenceLedger<String>()
+        ledger.shown("settings")
+        ledger.shown("diagnostics")
+        ledger.keep { $0 == "diagnostics" }
+        XCTAssertEqual(ledger.open, ["diagnostics"])
+        ledger.keep { _ in false }
+        XCTAssertFalse(ledger.showsInDock)
+    }
+}

@@ -26,6 +26,10 @@ private struct FixedWidthWindowAccessor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> FixedWidthWindowView { FixedWidthWindowView(policy: policy) }
     func updateNSView(_ view: FixedWidthWindowView, context: Context) {}
+
+    static func dismantleNSView(_ view: FixedWidthWindowView, coordinator: Void) {
+        view.tearDown()
+    }
 }
 
 final class FixedWidthWindowView: NSView {
@@ -33,6 +37,8 @@ final class FixedWidthWindowView: NSView {
     private weak var configuredWindow: NSWindow?
     private var observers: [NSObjectProtocol] = []
     private var adjusting = false
+    /// False once the configured window has closed, until it is shown again.
+    private var windowIsOpen = false
 
     init(policy: WindowSizePolicy) {
         self.policy = policy
@@ -45,20 +51,30 @@ final class FixedWidthWindowView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window !== configuredWindow else { return }
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
-        observers = []
-        let previous = configuredWindow
-        configuredWindow = window
-        if let previous { AppWindowPresence.windowClosed(previous) }
+        tearDown()
         guard let window else { return }
+        configuredWindow = window
+        windowIsOpen = true
         configure(window)
         // SwiftUI may apply its default or restored size after the view attaches,
-        // so the saved height and width correction run once it has settled.
+        // so the saved height and width correction run once it has settled. By then the
+        // window may have closed or been replaced; only a current, open window is
+        // restored, registered and brought forward.
         DispatchQueue.main.async { [weak self, weak window] in
-            guard let self, let window else { return }
+            guard let self, let window, self.configuredWindow === window, self.windowIsOpen else { return }
             self.restore(window)
             AppWindowPresence.windowShown(window, bringToFront: true)
         }
+    }
+
+    /// Stops observing the configured window and removes it from the Dock bookkeeping.
+    /// Runs when the view moves to another window or none, and when SwiftUI dismantles it.
+    func tearDown() {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers = []
+        if let previous = configuredWindow { AppWindowPresence.windowClosed(previous) }
+        configuredWindow = nil
+        windowIsOpen = false
     }
 
     private func configure(_ window: NSWindow) {
@@ -77,13 +93,15 @@ final class FixedWidthWindowView: NSView {
             })
         }
         // The Dock icon stays while a Settings or Diagnostics window is open (see AppWindowPresence).
-        observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak window] _ in
+        observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
+                self?.windowIsOpen = false
                 if let window { AppWindowPresence.windowClosed(window) }
             }
         })
-        observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak window] _ in
+        observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
+                self?.windowIsOpen = true
                 if let window { AppWindowPresence.windowShown(window, bringToFront: false) }
             }
         })

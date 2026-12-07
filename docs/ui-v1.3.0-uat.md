@@ -38,7 +38,12 @@ For **Settings** (480 pt wide, initial 630 pt, minimum 400 pt) and **VPN Diagnos
 - With Finder or another app in front, open Settings from the popover (footer, Manage Profiles… and the update arrow) and Diagnostics: the window opens in front of the other app and is focused.
 - Leave Settings open, switch to another app, then click Settings in the popover again: the existing window comes forward.
 - While Settings or Diagnostics is open, SwanBar shows in the Dock and in Command-Tab; clicking the Dock icon brings its window forward.
-- Close the last of those windows: the Dock icon and the app menu disappear and SwanBar stays in the menu bar; the VPN stays connected.
+- Open both windows, close one: the Dock icon stays. Close the other: the Dock icon and the app menu disappear and SwanBar stays in the menu bar.
+- Minimize Settings to the Dock and restore it: the Dock icon stays while it is minimized and the window comes back at the same size.
+- Close the last window, then open it again from the popover: it comes to the front and the Dock icon returns. Repeat a few times; no Dock icon is left behind with no window open.
+- With a verified update available, the popover's update arrow opens Settings in front at Software Update.
+- The windows sit at the normal level: another app clicked afterwards goes on top of them (not always on top).
+- While connected, opening and closing these windows does not drop or reconnect the VPN, and the OTA check/install flow behaves as before.
 
 ## Evidence for the PR
 

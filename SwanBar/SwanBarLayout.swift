@@ -154,3 +154,20 @@ nonisolated enum DiagnosticsSelection {
         }
     }
 }
+
+/// Which of SwanBar's own windows keep it in the Dock and Command-Tab. SwanBar shows there
+/// while at least one tracked window is open and goes back to the menu bar only when the
+/// last one closes or is gone without a close notification.
+nonisolated struct WindowPresenceLedger<Key: Hashable & Sendable>: Sendable {
+    private(set) var open: Set<Key> = []
+
+    var showsInDock: Bool { !open.isEmpty }
+
+    mutating func shown(_ key: Key) { open.insert(key) }
+
+    mutating func closed(_ key: Key) { open.remove(key) }
+
+    /// Drops windows that no longer exist, so a window released without closing
+    /// cannot leave a Dock icon behind.
+    mutating func keep(where isAlive: (Key) -> Bool) { open = open.filter(isAlive) }
+}
