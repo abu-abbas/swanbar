@@ -1,0 +1,37 @@
+Screen frame (0.0, 0.0, 1024.0, 768.0), visible (0.0, 63.0, 1024.0, 674.0), scale 1.0
+popover-disconnected-light: content 340x238
+popover-connected-light: content 340x418
+popover-error-long-profile-light: content 340x322
+settings-default-light: content 480x630
+  native contentMinSize (480.0, 400.0), contentMaxSize (480.0, inf)
+  fullScreenNone true, tilingDisallowed true, zoom enabled false
+  after programmatic 500 pt wider frame: content width 480 (policy 480)
+  after zoom: content width 480
+settings-min-light: content 480x400
+settings-tall-light: content 480x642
+diagnostics-overview-light: content 760x580
+  native contentMinSize (760.0, 460.0), contentMaxSize (760.0, inf)
+  fullScreenNone true, tilingDisallowed true, zoom enabled false
+  after programmatic 500 pt wider frame: content width 760 (policy 760)
+  after zoom: content width 760
+diagnostics-connectivity-light: content 760x580
+diagnostics-throughput-light: content 760x580
+diagnostics-history-light: content 760x580
+diagnostics-export-light: content 760x580
+diagnostics-overview-min-light: content 760x460
+diagnostics-overview-tall-light: content 760x642
+popover-disconnected-dark: content 340x238
+popover-connected-dark: content 340x418
+popover-error-long-profile-dark: content 340x322
+settings-default-dark: content 480x630
+  native contentMinSize (480.0, 400.0), contentMaxSize (480.0, inf)
+  fullScreenNone true, tilingDisallowed true, zoom enabled false
+  after programmatic 500 pt wider frame: content width 480 (policy 480)
+  after zoom: content width 480
+settings-min-dark: content 480x400
+settings-tall-dark: content 480x642
+diagnostics-overview-dark: content 760x580
+diagnostics-connectivity-dark: content 760x580
+diagnostics-throughput-dark: content 760x580
+diagnostics-history-dark: content 760x580
+diagnostics-export-dark: content 760x580
