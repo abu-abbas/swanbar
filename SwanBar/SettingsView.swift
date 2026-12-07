@@ -8,7 +8,6 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(VPNViewModel.self) private var viewModel
     @State private var path = NavigationPath()
-    @State private var showsEngineDetails = false
     @AppStorage(AppearancePreference.storageKey) private var appearance: AppearancePreference = .system
 
     var body: some View {
@@ -70,23 +69,10 @@ struct SettingsView: View {
                     SoftwareUpdateSettings().id("software-update")
 
                     Section {
-                        engineStatus
-                        if let status = viewModel.helperStatus {
-                            ForEach(status.integrityProblems, id: \.self) { problem in
-                                Label(problem, systemImage: "exclamationmark.triangle")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                            ForEach(status.portConflicts, id: \.self) { conflict in
-                                Label("Also using the VPN ports: \(conflict)", systemImage: "exclamationmark.triangle")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        HStack {
-                            Spacer()
+                        // State on the left, actions on the right, then the engine facts.
+                        HStack(spacing: 8) {
+                            engineStatus
+                            Spacer(minLength: 12)
                             if viewModel.isSettingUpEngine || viewModel.isCheckingEngine {
                                 ProgressView()
                                     .controlSize(.small)
@@ -101,24 +87,35 @@ struct SettingsView: View {
                             }
                             .disabled(viewModel.engineState == .notBundled || viewModel.isSettingUpEngine)
                         }
-                        if viewModel.engineState == .ready || viewModel.engineMessage != nil {
-                            DisclosureGroup("Details", isExpanded: $showsEngineDetails) {
-                                if viewModel.engineState == .ready {
-                                    LabeledContent("Engine", value: "Bundled strongSwan")
-                                    if let engineID = viewModel.helperStatus?.engineID {
-                                        LabeledContent("Version") {
-                                            Text(verbatim: engineID).textSelection(.enabled)
-                                        }
-                                    }
-                                }
-                                if let engineMessage = viewModel.engineMessage {
-                                    Text(engineMessage)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if let status = viewModel.helperStatus {
+                            ForEach(status.integrityProblems, id: \.self) { problem in
+                                Label(problem, systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            ForEach(status.portConflicts, id: \.self) { conflict in
+                                Label("Also using the VPN ports: \(conflict)", systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if viewModel.engineState == .ready {
+                            LabeledContent("Engine", value: "Bundled strongSwan")
+                            if let engineID = viewModel.helperStatus?.engineID {
+                                LabeledContent("Version") {
+                                    Text(verbatim: engineID).textSelection(.enabled)
                                 }
                             }
+                        }
+                        // The result of Check Engine or of a setup, only once there is one.
+                        if let engineMessage = viewModel.engineMessage {
+                            Text(engineMessage)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if viewModel.engineInstallErrorDetails != nil {
                             Button("Setup Error Details…") {
