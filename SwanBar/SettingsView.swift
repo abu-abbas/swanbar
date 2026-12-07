@@ -8,6 +8,8 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(VPNViewModel.self) private var viewModel
     @State private var path = NavigationPath()
+    @State private var showsEngineDetails = false
+    @AppStorage(AppearancePreference.storageKey) private var appearance: AppearancePreference = .system
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -48,12 +50,17 @@ struct SettingsView: View {
                     }
 
                     Section {
+                        Picker("Appearance", selection: $appearance) {
+                            ForEach(AppearancePreference.allCases) { option in
+                                Text(option.title).tag(option)
+                            }
+                        }
                         Toggle("Show public IP address", isOn: Binding(
                             get: { viewModel.lookUpPublicIP },
                             set: { viewModel.lookUpPublicIP = $0 }
                         ))
                     } header: {
-                        Text("Privacy")
+                        Text("Privacy & Appearance")
                     } footer: {
                         Text("Looks up your public IP with api.ipify.org after connecting, which tells that service your IP address.")
                             .font(.caption)
@@ -63,26 +70,19 @@ struct SettingsView: View {
                     SoftwareUpdateSettings().id("software-update")
 
                     Section {
-                        switch viewModel.engineState {
-                        case .ready:
-                            Text("Bundled strongSwan" + (viewModel.helperStatus?.engineID.map { " (\($0))" } ?? ""))
-                        case .notBundled:
-                            Text("This build doesn't include the VPN engine.")
-                                .foregroundStyle(.secondary)
-                        case .needsInstall(let reason):
-                            Text(reason)
-                                .foregroundStyle(.secondary)
-                        }
+                        engineStatus
                         if let status = viewModel.helperStatus {
                             ForEach(status.integrityProblems, id: \.self) { problem in
                                 Label(problem, systemImage: "exclamationmark.triangle")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
                             }
                             ForEach(status.portConflicts, id: \.self) { conflict in
                                 Label("Also using the VPN ports: \(conflict)", systemImage: "exclamationmark.triangle")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
                             }
                         }
                         HStack {
@@ -101,12 +101,23 @@ struct SettingsView: View {
                             }
                             .disabled(viewModel.engineState == .notBundled || viewModel.isSettingUpEngine)
                         }
-                        if let engineMessage = viewModel.engineMessage {
-                            DisclosureGroup("Engine Check Details") {
-                                Text(engineMessage)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
+                        if viewModel.engineState == .ready || viewModel.engineMessage != nil {
+                            DisclosureGroup("Details", isExpanded: $showsEngineDetails) {
+                                if viewModel.engineState == .ready {
+                                    LabeledContent("Engine", value: "Bundled strongSwan")
+                                    if let engineID = viewModel.helperStatus?.engineID {
+                                        LabeledContent("Version") {
+                                            Text(verbatim: engineID).textSelection(.enabled)
+                                        }
+                                    }
+                                }
+                                if let engineMessage = viewModel.engineMessage {
+                                    Text(engineMessage)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
                         if viewModel.engineInstallErrorDetails != nil {
@@ -136,12 +147,38 @@ struct SettingsView: View {
                 ProfileEditView(profileID: profileID)
             }
         }
-        .frame(width: 380)
-        .frame(minHeight: 420, idealHeight: 480, maxHeight: 760)
+        .fixedWidthWindow(.settings)
+        .onChange(of: appearance, initial: false) { _, newValue in newValue.apply() }
         .task {
             await viewModel.refreshEngineState()
             if viewModel.engineState == .ready {
                 viewModel.helperStatus = try? await viewModel.fetchHelperStatus()
+            }
+        }
+    }
+
+    /// One line with the engine's state; the full reason stays readable and selectable.
+    @ViewBuilder
+    private var engineStatus: some View {
+        switch viewModel.engineState {
+        case .ready:
+            Label {
+                Text("Ready")
+            } icon: {
+                Circle().fill(.green).frame(width: 8, height: 8)
+            }
+            .accessibilityLabel("VPN engine ready")
+        case .notBundled:
+            Text("This build doesn't include the VPN engine.")
+                .foregroundStyle(.secondary)
+        case .needsInstall(let reason):
+            Label {
+                Text(reason)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Circle().fill(.orange).frame(width: 8, height: 8)
             }
         }
     }

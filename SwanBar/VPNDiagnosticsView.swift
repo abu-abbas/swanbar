@@ -15,6 +15,31 @@ struct VPNDiagnosticsView: View {
     @State private var upload = false
     @State private var confirmClear = false
     @State private var message: String?
+    @State private var page: Page? = .overview
+    @State private var showsRawReport = true
+
+    enum Page: String, CaseIterable, Identifiable {
+        case overview, connectivity, throughput, history, export
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .overview: "Overview"
+            case .connectivity: "Connectivity"
+            case .throughput: "Throughput"
+            case .history: "History"
+            case .export: "Export"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .overview: "gauge.with.dots.needle.33percent"
+            case .connectivity: "point.3.connected.trianglepath.dotted"
+            case .throughput: "arrow.up.arrow.down"
+            case .history: "clock.arrow.circlepath"
+            case .export: "square.and.arrow.up"
+            }
+        }
+    }
 
     private struct HistoryEntry: Codable, Identifiable {
         let profileID: String
@@ -28,10 +53,119 @@ struct VPNDiagnosticsView: View {
     }
 
     private var report: DiagnosticReport? {
-        (history.first { $0.id == selected } ?? history.first)?.report
+        selectedEntry?.report
     }
 
+    private var selectedEntry: HistoryEntry? {
+        history.first { $0.id == selected } ?? history.first
+    }
+
+    private var latestConnectivity: HistoryEntry? {
+        history.first { $0.test == "Connectivity" }
+    }
+
+    private var latestThroughput: HistoryEntry? {
+        history.first { $0.test != "Connectivity" }
+    }
+
+    private var currentPage: Page { page ?? .overview }
+
     var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            VStack(spacing: 0) {
+                pageHeader
+                Divider()
+                pageContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                pageFooter
+            }
+        }
+        .fixedWidthWindow(.diagnostics)
+        .confirmationDialog("Delete the local diagnostic history?", isPresented: $confirmClear) {
+            Button("Delete History", role: .destructive) {
+                historyData = Data()
+                selected = nil
+            }
+        }
+        .onDisappear { task?.cancel() }
+        .onChange(of: vpn.state) { _, _ in task?.cancel() }
+        .onChange(of: vpn.activeProfileID) { _, _ in task?.cancel() }
+    }
+
+    // MARK: Layout
+
+    private var sidebar: some View {
+        List(Page.allCases, selection: $page) { item in
+            Label(item.title, systemImage: item.icon)
+        }
+        .listStyle(.sidebar)
+        .frame(width: 180)
+    }
+
+    /// Pinned above the scrolling page: the page title, the connection it describes and Run Tests.
+    private var pageHeader: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(currentPage.title).font(.title2.weight(.semibold))
+                Text("\(vpn.profileName) · \(vpn.statusText)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            if task != nil {
+                ProgressView().controlSize(.small)
+                Button("Cancel") { task?.cancel() }
+            }
+            Button("Run Tests", action: run)
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 6))
+                .disabled(task != nil || vpn.state == .connecting || vpn.state == .disconnecting
+                          || (!internetEndpoint.isEmpty && VPNDiagnostics.throughputURL(internetEndpoint) == nil))
+                .help("Runs the connectivity checks for the active profile.")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    /// Pinned below the scrolling page: the latest status and the redacted copy action.
+    private var pageFooter: some View {
+        HStack(spacing: 12) {
+            if let message {
+                Text(message).foregroundStyle(.secondary).lineLimit(2)
+            } else if let entry = history.first {
+                Text("Last run \(entry.report.date.formatted(.relative(presentation: .named)))")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No reports yet.").foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Copy Redacted Report") { if let report { copy(report) } }
+                .disabled(report == nil)
+        }
+        .font(.callout)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private var pageContent: some View {
+        switch currentPage {
+        case .overview: overview
+        case .connectivity: connectivity
+        case .throughput: throughputPage
+        case .history: historyPage
+        case .export: exportPage
+        }
+    }
+
+    // MARK: Overview
+
+    private var overview: some View {
         Form {
             Section("Connection") {
                 LabeledContent("Profile", value: vpn.profileName)
@@ -41,18 +175,77 @@ struct VPNDiagnosticsView: View {
                 }
                 LabeledContent("Authentication", value: "IKEv1 · PSK+XAuth")
                 LabeledContent("Engine", value: vpn.helperStatus?.engineID ?? "Unknown")
+            }
+            Section {
+                let latest = latestConnectivity?.report
+                HStack(spacing: 10) {
+                    MetricTile(title: "Latency", value: MeasuredValue.milliseconds(latest?.latency))
+                    MetricTile(title: "Packet loss", value: MeasuredValue.percent(latest?.loss))
+                    MetricTile(title: "Jitter", value: MeasuredValue.milliseconds(latest?.jitter))
+                }
+                .listRowInsets(EdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10))
+                if let latest {
+                    checkRows(latest)
+                } else {
+                    Text("Run Tests to check the gateway, DNS and internal services.")
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Latest Connectivity Test")
+            } footer: {
+                routeNote
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Connectivity
+
+    private var connectivity: some View {
+        Form {
+            Section {
                 TextField("Optional Internet HTTPS endpoint", text: $internetEndpoint)
-                HStack {
-                    Button("Run Diagnostics", action: run)
-                        .disabled(task != nil || vpn.state == .connecting || vpn.state == .disconnecting
-                                  || (!internetEndpoint.isEmpty && VPNDiagnostics.throughputURL(internetEndpoint) == nil))
-                    if task != nil {
-                        ProgressView().controlSize(.small)
-                        Button("Cancel") { task?.cancel() }
+                    .disabled(task != nil)
+            } header: {
+                Text("Options")
+            } footer: {
+                Text("Run Tests also checks this HTTPS endpoint when one is set.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let entry = latestConnectivity {
+                Section {
+                    LabeledContent("Tested", value: entry.report.date.formatted(date: .abbreviated, time: .standard))
+                    LabeledContent("VPN at test time", value: entry.report.connected ? "Connected" : "Inactive")
+                    checkRows(entry.report)
+                } header: {
+                    Text("Checks")
+                } footer: {
+                    routeNote
+                }
+                Section("Timings") {
+                    let timings = timingRows(entry.report)
+                    if timings.isEmpty {
+                        Text("No timings were measured.").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(timings, id: \.0) { name, value in
+                            LabeledContent(name, value: value).monospacedDigit()
+                        }
                     }
                 }
-                if let message { Text(message).foregroundStyle(.secondary) }
+            } else {
+                Section("Checks") {
+                    Text("No connectivity test has run yet.").foregroundStyle(.secondary)
+                }
             }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Throughput
+
+    private var throughputPage: some View {
+        Form {
             Section("Throughput") {
                 TextField("Authorized HTTPS endpoint", text: $endpoint)
                 Toggle("Measure upload (HTTPS PUT)", isOn: $upload).disabled(task != nil)
@@ -72,43 +265,208 @@ struct VPNDiagnosticsView: View {
                         Button(upload ? "Start Upload" : "Start Download", action: throughput)
                     }
             }
-            Section("Local History") {
-                if !history.isEmpty {
-                    Picker("Report", selection: Binding(get: { report?.id }, set: { selected = $0 })) {
-                        ForEach(history) { item in
-                            let profile = vpn.profiles.first { $0.id == item.profileID }?.displayName ?? "Deleted profile"
-                            Text("\(item.report.date.formatted(date: .abbreviated, time: .standard)) · \(item.test) · \(profile)")
-                                .tag(Optional(item.id))
+            Section {
+                if let entry = latestThroughput {
+                    let result = entry.report
+                    LabeledContent("Test", value: entry.test)
+                    LabeledContent("Tested", value: result.date.formatted(date: .abbreviated, time: .standard))
+                    if entry.test == "Upload" {
+                        LabeledContent("Upload", value: MeasuredValue.megabitsPerSecond(result.uploadMbps)).monospacedDigit()
+                    } else {
+                        LabeledContent("Download", value: MeasuredValue.megabitsPerSecond(result.downloadMbps)).monospacedDigit()
+                    }
+                    if let bytes = result.transferredBytes {
+                        LabeledContent("Measured payload",
+                                       value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary))
+                    }
+                    if let duration = result.durationSeconds {
+                        LabeledContent("Duration", value: String(format: "%.1f s", duration)).monospacedDigit()
+                    }
+                    checkRows(result)
+                } else {
+                    Text("No throughput test has run yet. Tests only run when you start one.")
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Latest Result")
+            } footer: {
+                Text("Throughput is measured to the endpoint you choose; the route it took is not verified.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: History
+
+    private var historyPage: some View {
+        Form {
+            if history.isEmpty {
+                Section("Local History") {
+                    Text("No reports yet.").foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(historyDays, id: \.day) { group in
+                    Section(group.day.formatted(date: .complete, time: .omitted)) {
+                        ForEach(group.entries) { entry in
+                            historyRow(entry)
                         }
                     }
                 }
                 if let report {
-                    Text(report.summary).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    Section("Selected Report") {
+                        rawReport(report)
+                    }
+                }
+                Section {
                     HStack {
-                        Button("Copy Redacted Report") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(report.summary, forType: .string)
-                        }
-                        Button("Export…") { export(report) }
+                        Spacer()
                         Button("Clear History…", role: .destructive) { confirmClear = true }
                             .disabled(task != nil)
                     }
-                } else {
+                } footer: {
+                    Text("Reports stay on this Mac. The newest 20 are kept.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var historyDays: [(day: Date, entries: [HistoryEntry])] {
+        let calendar = Calendar.current
+        var groups: [(day: Date, entries: [HistoryEntry])] = []
+        for entry in history {
+            let day = calendar.startOfDay(for: entry.report.date)
+            if let last = groups.indices.last, groups[last].day == day {
+                groups[last].entries.append(entry)
+            } else {
+                groups.append((day, [entry]))
+            }
+        }
+        return groups
+    }
+
+    private func historyRow(_ entry: HistoryEntry) -> some View {
+        let isSelected = entry.id == selectedEntry?.id
+        return Button {
+            selected = entry.id
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                Text(entry.report.date.formatted(date: .omitted, time: .standard))
+                    .monospacedDigit()
+                Text(entry.test)
+                Text(profileName(for: entry))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Text(outcome(of: entry))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    // MARK: Export
+
+    private var exportPage: some View {
+        Form {
+            if let entry = selectedEntry {
+                Section {
+                    LabeledContent("Report", value: "\(entry.report.date.formatted(date: .abbreviated, time: .standard)) · \(entry.test)")
+                    HStack {
+                        Button("Copy Redacted Report") { copy(entry.report) }
+                        Button("Export…") { export(entry.report) }
+                    }
+                } header: {
+                    Text("Export")
+                } footer: {
+                    Text("Choose another report in History. Exports contain only the redacted report: no credentials, profile identifiers, addresses or destinations.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    DisclosureGroup("Raw Report", isExpanded: $showsRawReport) {
+                        rawReport(entry.report)
+                    }
+                }
+            } else {
+                Section("Export") {
                     Text("No reports yet.").foregroundStyle(.secondary)
                 }
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 560, minHeight: 480)
-        .confirmationDialog("Delete the local diagnostic history?", isPresented: $confirmClear) {
-            Button("Delete History", role: .destructive) {
-                historyData = Data()
-                selected = nil
+    }
+
+    // MARK: Shared pieces
+
+    @ViewBuilder
+    private func checkRows(_ report: DiagnosticReport) -> some View {
+        ForEach(Array(report.checks.enumerated()), id: \.offset) { _, check in
+            LabeledContent(check.name) {
+                Text(check.outcome)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
         }
-        .onDisappear { task?.cancel() }
-        .onChange(of: vpn.state) { _, _ in task?.cancel() }
-        .onChange(of: vpn.activeProfileID) { _, _ in task?.cancel() }
+    }
+
+    private func timingRows(_ report: DiagnosticReport) -> [(String, String)] {
+        [
+            ("Local gateway RTT", report.localGatewayMilliseconds),
+            ("Internet HTTPS HEAD", report.internetMilliseconds),
+            ("DNS lookup", report.dnsMilliseconds),
+            ("Internal TCP setup", report.serviceTCPMilliseconds),
+            ("Internal TLS handshake", report.serviceTLSMilliseconds),
+            ("Internal time to first byte", report.serviceFirstByteMilliseconds),
+            ("Internal HTTPS HEAD", report.serviceMilliseconds),
+        ].compactMap { name, value in value.map { (name, MeasuredValue.milliseconds($0)) } }
+    }
+
+    private var routeNote: some View {
+        Text("A passing check shows the destination answered. It does not prove the traffic went through the VPN tunnel.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func rawReport(_ report: DiagnosticReport) -> some View {
+        Text(report.summary)
+            .font(.system(.callout, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func profileName(for entry: HistoryEntry) -> String {
+        vpn.profiles.first { $0.id == entry.profileID }?.displayName ?? "Deleted profile"
+    }
+
+    private func outcome(of entry: HistoryEntry) -> String {
+        let report = entry.report
+        switch entry.test {
+        case "Connectivity":
+            if report.checks.contains(where: { $0.name == "Quick test deadline" }) { return "Partial results" }
+            return report.latency.map { "Latency \(MeasuredValue.milliseconds($0))" } ?? "\(report.checks.count) checks"
+        case "Upload":
+            return report.uploadMbps.map { MeasuredValue.megabitsPerSecond($0) } ?? "Unavailable"
+        default:
+            return report.downloadMbps.map { MeasuredValue.megabitsPerSecond($0) } ?? "Unavailable"
+        }
+    }
+
+    private func copy(_ report: DiagnosticReport) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report.summary, forType: .string)
     }
 
     private func run() {
@@ -180,5 +538,27 @@ struct VPNDiagnosticsView: View {
                 message = "Could not export the diagnostic report."
             }
         }
+    }
+}
+
+/// One measured value from the latest test, or "Not measured".
+private struct MetricTile: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value)
+                .font(value == MeasuredValue.notMeasured ? .callout : .title2.weight(.semibold))
+                .foregroundStyle(value == MeasuredValue.notMeasured ? .secondary : .primary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
+        .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
     }
 }
