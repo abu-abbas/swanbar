@@ -18,10 +18,10 @@ For **Settings** (480 pt wide, initial 630 pt, minimum 400 pt) and **VPN Diagnos
 
 ## Menu bar popover (P1)
 
-- Popover is 340 pt wide, fits its content, cannot be resized and has a solid (not translucent) background in Light and Dark.
+- Popover is 340 pt wide, fits its content, cannot be resized and keeps the native translucent menu bar background in Light and Dark.
 - Profile selector shows the profile name above the VPN username on two lines, with a trailing chevron and no shield icon. Try a very long name and username: each line truncates on its own and the selector height stays the same. A profile without a username shows "No username set".
 - The whole selector opens the profile menu while disconnected and is locked while connecting, connected or disconnecting.
-- Disconnected: no traffic graph. Connected: separate down/up readings; the monochrome graph appears once real samples arrive.
+- Disconnected: no traffic graph. Connected: separate down/up readings; the graph (download in the accent colour, upload in orange) appears once real samples arrive.
 - A long connection error or recovery message wraps in full and can be selected and copied.
 - Connect/Disconnect is a full-width rounded rectangle, not a pill. Diagnostics, Settings and Quit keep their icons.
 

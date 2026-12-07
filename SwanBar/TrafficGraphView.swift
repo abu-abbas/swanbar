@@ -6,8 +6,8 @@
 import SwiftUI
 import Charts
 
-/// Compact monochrome graph of the real traffic counters: download as a solid line over a
-/// light fill, upload as a dashed line. Callers hide it until real samples exist.
+/// Compact graph of the real traffic counters: download in the accent colour over a light
+/// fill, upload in orange. Callers hide it until real samples exist.
 struct TrafficGraphView: View {
     let samples: [TrafficSample]
 
@@ -19,7 +19,7 @@ struct TrafficGraphView: View {
                     y: .value("Download", sample.downloadBytesPerSecond),
                     series: .value("Series", "Download")
                 )
-                .foregroundStyle(Color.primary.opacity(0.08))
+                .foregroundStyle(Color.accentColor.opacity(0.25))
                 .interpolationMethod(.monotone)
 
                 LineMark(
@@ -27,8 +27,7 @@ struct TrafficGraphView: View {
                     y: .value("Download", sample.downloadBytesPerSecond),
                     series: .value("Series", "Download")
                 )
-                .foregroundStyle(Color.primary.opacity(0.75))
-                .lineStyle(StrokeStyle(lineWidth: 1.5))
+                .foregroundStyle(Color.accentColor)
                 .interpolationMethod(.monotone)
 
                 LineMark(
@@ -36,8 +35,7 @@ struct TrafficGraphView: View {
                     y: .value("Upload", sample.uploadBytesPerSecond),
                     series: .value("Series", "Upload")
                 )
-                .foregroundStyle(Color.secondary)
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                .foregroundStyle(.orange)
                 .interpolationMethod(.monotone)
             }
         }

@@ -28,8 +28,7 @@ struct MenuBarView: View {
         .padding(16)
         .frame(width: WindowSizePolicy.popoverWidth)
         .fixedSize(horizontal: false, vertical: true)
-        // A solid native surface instead of the menu bar window's translucent material.
-        .background(Color(nsColor: .windowBackgroundColor))
+        // No background of its own: the menu bar window's native translucent material shows through.
     }
 
     // MARK: Header
