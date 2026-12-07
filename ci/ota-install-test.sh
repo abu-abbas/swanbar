@@ -116,6 +116,33 @@ await_install_lock_free() {
   return 1
 }
 
+# The pinned v1.2.2 helper briefly takes the same lock for its own idle exit
+# and resolver work, and refuses an update that starts in that moment before
+# changing anything. Only that refusal is retried, after checking nothing
+# changed; any other result is returned for the scenario to judge.
+legacy_busy="SwanBar OTA: SwanBar setup or a VPN operation is already in progress."
+run_legacy_request() {
+  request_dir="$1"
+  for attempt_number in 1 2 3; do
+    await_install_lock_free
+    rm -f "$request_dir/legacy-result"
+    open -n -a "$installed" --args "--ota-ci-request=$request_dir"
+    for i in {1..240}; do
+      if [ -s "$request_dir/legacy-result" ]; then break; fi
+      sleep 0.5
+    done
+    if [ "$(cat "$request_dir/legacy-result" 2>/dev/null)" != "$legacy_busy" ]; then return 0; fi
+    test "$(baseline)" = 100
+    test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+    for i in {1..60}; do
+      if ! pgrep -x SwanBar >/dev/null; then break; fi
+      sleep 0.25
+    done
+    echo "The legacy helper was busy before the update started (attempt $attempt_number); nothing changed."
+    sleep 2
+  done
+}
+
 if [ "$scenario" = legacy ]; then
   legacy="$PWD/build/legacy-source"
   test "$(git -C "$legacy" rev-parse HEAD)" = cc69afabe3e8e66dbe7c2c6962a2a714f4ea46b8
@@ -139,12 +166,7 @@ if [ "$scenario" = legacy ]; then
   xcrun swiftc "$work/legacy-fail.swift" -o "$work/legacy-failure/SwanBar.app/Contents/MacOS/SwanBar"
   codesign --force --sign - --options runtime "$work/legacy-failure/SwanBar.app"
   release "$work/legacy-failure/SwanBar.app" 1.2.3 101 "$work/legacy-failed-request"
-  await_install_lock_free
-  open -n -a "$installed" --args "--ota-ci-request=$work/legacy-failed-request"
-  for i in {1..240}; do
-    if [ -s "$work/legacy-failed-request/legacy-result" ]; then break; fi
-    sleep 0.5
-  done
+  run_legacy_request "$work/legacy-failed-request"
   if ! grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"; then
     echo "Unexpected legacy failure result:" >&2
     cat "$work/legacy-failed-request/legacy-result" >&2 || true
@@ -165,12 +187,7 @@ if [ "$scenario" = legacy ]; then
 
   # The app drives the legacy installer and terminates itself after its call
   # returns. No CI signal stands in for the old Settings termination path.
-  await_install_lock_free
-  open -n -a "$installed" --args "--ota-ci-request=$work/request"
-  for i in {1..240}; do
-    if [ -s "$work/request/legacy-result" ]; then break; fi
-    sleep 0.5
-  done
+  run_legacy_request "$work/request"
   if ! grep -Fx committed "$work/request/legacy-result"; then
     if [ -f "$work/request/legacy-result" ]; then cat "$work/request/legacy-result"; fi
     sudo /usr/bin/log show --last 3m --style compact \
