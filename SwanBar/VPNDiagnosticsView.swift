@@ -20,6 +20,10 @@ struct VPNDiagnosticsView: View {
 
     typealias Page = DiagnosticsSelection.Page
 
+    init(initialPage: Page = .overview) {
+        _page = State(initialValue: initialPage)
+    }
+
     private struct HistoryEntry: Codable, Identifiable {
         let profileID: String
         let test: String

@@ -1,0 +1,32 @@
+name: UI snapshots (temporary, PR 18)
+on:
+  push:
+    branches: ['snapshots/**']
+permissions:
+  contents: read
+jobs:
+  snapshots:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v6
+      - name: Select newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+      - name: Build (Debug, ad-hoc)
+        run: |
+          xcodebuild -project SwanBar.xcodeproj -scheme SwanBar -configuration Debug \
+            -derivedDataPath build/dd CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+            build -quiet
+      - name: Render
+        run: |
+          mkdir -p build/snapshots
+          SWANBAR_SNAPSHOT_DIR="$PWD/build/snapshots" timeout 600 build/dd/Build/Products/Debug/SwanBar.app/Contents/MacOS/SwanBar || echo "exit $?"
+          ls -la build/snapshots
+          cat build/snapshots/checks.txt || true
+      - uses: actions/upload-artifact@v6
+        with:
+          name: snapshots
+          path: build/snapshots
+          retention-days: 7
