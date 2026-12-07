@@ -31,10 +31,19 @@ struct SoftwareUpdateSettings: View {
             Toggle("Check automatically when Settings opens", isOn: $automaticallyCheck)
             if let candidate {
                 LabeledContent("Available Version", value: candidate.release.version)
-                if !candidate.release.releaseNotes.isEmpty {
-                    Text(candidate.release.releaseNotes)
-                        .font(.caption)
-                        .textSelection(.enabled)
+                let notes = OTAReleaseNotes.display(candidate.release.releaseNotes)
+                if !notes.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("What's New")
+                            .font(.caption.weight(.semibold))
+                        // Verbatim plain text from the signed manifest: no Markdown, links or
+                        // HTML. display(_:) already caps it at 30 lines and 2,000 characters.
+                        Text(verbatim: notes)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityElement(children: .combine)
                 }
             }
             if let progress {

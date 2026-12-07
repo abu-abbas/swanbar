@@ -28,6 +28,9 @@ struct SignOTA {
         let notes = URL(fileURLWithPath: arguments[5])
         let filename = "SwanBar-\(version)-ota.zip"
         guard archive.lastPathComponent == filename else { throw Failure.invalidArguments }
+        // Plain text only, within the size every client renders. Checked before any artifact work.
+        let releaseNotes = try String(contentsOf: notes, encoding: .utf8)
+        guard OTAReleaseNotes.isValid(releaseNotes) else { throw Failure.invalidReleaseNotes }
 
         let (key, pin) = try productionSigner()
 
@@ -60,7 +63,7 @@ struct SignOTA {
             "minimumMacOS": OTAApplication.normalizeMinimumOS(minimum), "artifactFilename": filename,
             "artifactURL": "https://github.com/abu-abbas/swanbar/releases/download/v\(version)/\(filename)",
             "artifactSize": size, "sha256": sha.finalize().map { String(format: "%02x", $0) }.joined(),
-            "expiresAt": expiry, "releaseNotes": try String(contentsOf: notes, encoding: .utf8)
+            "expiresAt": expiry, "releaseNotes": releaseNotes
         ]
         let manifest = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         // Self-check the candidate against the pinned public key and exact artifact.
@@ -90,5 +93,5 @@ struct SignOTA {
         return (key, pin)
     }
 
-    private enum Failure: Error { case invalidArguments, signingConfiguration }
+    private enum Failure: Error { case invalidArguments, invalidReleaseNotes, signingConfiguration }
 }

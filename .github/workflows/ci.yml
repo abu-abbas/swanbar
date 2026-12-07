@@ -48,6 +48,8 @@ jobs:
         run: bash ci/ota-test-fixture.sh swift test
       - name: Validate release workflow recovery with mock GitHub state
         run: python3 ci/release-workflow-test.py
+      - name: Check the signed in-app change list generator
+        run: python3 -I ci/ota-release-notes-test.py
       - name: Check shell scripts
         run: |
           for script in Helper/install.sh Helper/uninstall.sh engine/*.sh tools/*.sh ci/*.sh; do

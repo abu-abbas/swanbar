@@ -108,3 +108,66 @@ public nonisolated struct OTARelease: Decodable, Sendable {
         return string.split(separator: ".").compactMap { Int($0) }
     }
 }
+
+/// The change list signed into the OTA manifest's `releaseNotes`. It is plain text,
+/// never Markdown or HTML, so nothing in it can load remote content or run code.
+public nonisolated enum OTAReleaseNotes {
+    /// The release signer refuses larger notes, which keeps old clients readable too.
+    /// Keep in step with OTA_NOTES_MAX_BYTES in tools/ota-release-notes.py.
+    public static let maximumBytes = 4_000
+
+    /// Release side: the notes the signer accepts. Only newlines and visible text.
+    public static func isValid(_ notes: String) -> Bool {
+        notes.utf8.count <= maximumBytes && notes.unicodeScalars.allSatisfy { $0 == "\n" || !isHidden($0) }
+    }
+
+    /// Client side: what Settings shows for any manifest, including older ones.
+    /// Drops control and invisible format characters (such as bidi overrides),
+    /// collapses blank lines and caps the length with an ellipsis.
+    public static func display(_ notes: String, maximumLines: Int = 30, maximumCharacters: Int = 2_000) -> String {
+        var scalars = String.UnicodeScalarView()
+        var previous: Unicode.Scalar?
+        for scalar in notes.unicodeScalars {
+            defer { previous = scalar }
+            if scalar == "\n", previous == "\r" { continue }
+            if ["\r", "\n", "\u{2028}", "\u{2029}"].contains(scalar) {
+                scalars.append("\n")
+            } else if scalar.properties.isWhitespace {
+                scalars.append(" ")
+            } else if !isHidden(scalar) {
+                scalars.append(scalar)
+            }
+        }
+        var lines: [String] = []
+        for raw in String(scalars).split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw.reversed().drop { $0 == " " }.reversed())
+            if line.isEmpty, lines.last?.isEmpty ?? true { continue }
+            lines.append(line)
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+
+        var shown: [String] = []
+        var characters = 0
+        for (index, line) in lines.enumerated() {
+            let room = maximumCharacters - characters
+            if index == maximumLines || room <= 0 {
+                shown.append("…")
+                break
+            }
+            if line.count > room {
+                shown.append(String(line.prefix(room)) + "…")
+                break
+            }
+            shown.append(line)
+            characters += line.count
+        }
+        return shown.joined(separator: "\n")
+    }
+
+    private static func isHidden(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .control, .format, .privateUse, .surrogate, .lineSeparator, .paragraphSeparator: return true
+        default: return false
+        }
+    }
+}
