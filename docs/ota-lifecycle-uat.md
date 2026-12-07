@@ -17,11 +17,11 @@ The previous Keychain API returned nil for every read failure,
 including denied access. These code paths explain plausible failure
 mechanisms; attribution of each physical-Mac symptom remains open.
 
-The OTA archive has no xattrs. The privileged extractor explicitly
-sets quarantine on the authenticated staged .app before replacement.
-The installer retains quarantine on the user-facing app. Only its
-validated launch payloads are handled by the existing quarantine
-policy. Ad-hoc signing may still require approval for a new build.
+The OTA archive has no xattrs. Up to v1.2.3 the privileged extractor
+explicitly set quarantine on the authenticated staged .app before
+replacement, so ad-hoc signed OTA builds required approval. From v1.2.4
+the coordinator installs the authenticated app without quarantine; see
+[OTA and Gatekeeper](ota-gatekeeper-uat.md).
 If startup is blocked and the transaction rolls back, wait for recovery
 and reopen the restored copy in Applications. Confirm its version.
 Use an official DMG as the transition path if v1.2.2 OTA cannot finish.

@@ -1,8 +1,10 @@
+import CryptoKit
+import Darwin
 import Foundation
 import Security
 
 public nonisolated enum OTADownload {
-    public enum DownloadError: Error { case rejectedResponse, sizeLimit, missingReleaseAsset, incompleteRelease, noPublishedRelease }
+    public enum DownloadError: Error { case rejectedResponse, sizeLimit, missingReleaseAsset, incompleteRelease, noPublishedRelease, missingLocalAsset }
 
     public struct Candidate: Sendable {
         public let release: OTARelease
@@ -27,6 +29,12 @@ public nonisolated enum OTADownload {
         } catch DownloadError.missingReleaseAsset {
             throw DownloadError.incompleteRelease
         }
+        return try authenticate(manifest, signature: signature, key: key,
+                                installedBuild: installedBuild, installedVersion: installedVersion)
+    }
+
+    private static func authenticate(_ manifest: Data, signature: Data, key: Curve25519.Signing.PublicKey,
+                                     installedBuild: UInt64, installedVersion: String) throws -> Candidate {
         #if arch(arm64)
         let architecture = "arm64"
         #else
@@ -37,6 +45,41 @@ public nonisolated enum OTADownload {
             osVersion: ProcessInfo.processInfo.operatingSystemVersion
         )
         return Candidate(release: release, manifest: manifest, signature: signature)
+    }
+
+    /// Release assets the owner downloaded themselves, for example from an
+    /// unpublished draft: `manifest.json`, `manifest.sig` and the archive the
+    /// manifest names, in one folder. They pass the same production key,
+    /// build floor, size and SHA-256 checks as a published update, and the
+    /// privileged installer verifies them again. There is no trust override.
+    public static func local(_ directory: URL, installedBuild: UInt64, installedVersion: String) throws -> (Candidate, FileHandle) {
+        try local(directory, installedBuild: installedBuild, installedVersion: installedVersion,
+                  key: OTAReleaseTrust.productionKey())
+    }
+
+    static func local(_ directory: URL, installedBuild: UInt64, installedVersion: String,
+                      key: Curve25519.Signing.PublicKey) throws -> (Candidate, FileHandle) {
+        func open(_ name: String) throws -> FileHandle {
+            let fd = Darwin.open(directory.appendingPathComponent(name).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { throw DownloadError.missingLocalAsset }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw DownloadError.rejectedResponse }
+            return handle
+        }
+        func small(_ name: String, limit: Int) throws -> Data {
+            let handle = try open(name)
+            defer { try? handle.close() }
+            guard let data = try handle.read(upToCount: limit + 1), data.count <= limit else {
+                throw DownloadError.sizeLimit
+            }
+            return data
+        }
+        let candidate = try authenticate(small("manifest.json", limit: 65_536), signature: small("manifest.sig", limit: 64),
+                                         key: key, installedBuild: installedBuild, installedVersion: installedVersion)
+        let archive = try open(candidate.release.artifactFilename)
+        defer { try? archive.close() }
+        return (candidate, try candidate.release.verifiedArtifact(copying: archive))
     }
 
     public struct Progress: Sendable {

@@ -131,6 +131,21 @@ final class HelperService: NSObject, SwanBarHelperProtocol {
         }
     }
 
+    func confirmPendingOTAStartup(reply: @escaping (String?) -> Void) {
+        // The calling connection is only known while its message is dispatched.
+        let caller = NSXPCConnection.current()?.effectiveUserIdentifier
+        queue.async {
+            do {
+                guard let caller else { throw HelperFailure("Unauthenticated OTA startup confirmation.") }
+                try OTAReplacement.confirmPendingStartup(caller: caller)
+                reply(nil)
+            } catch {
+                NSLog("SwanBar OTA: pending startup check failed.")
+                reply("\(error)")
+            }
+        }
+    }
+
     func connect(profile profileData: Data, psk: String, xauthPassword: String, reply: @escaping ([String]?, String?) -> Void) {
         queue.async {
             let lease: UUID

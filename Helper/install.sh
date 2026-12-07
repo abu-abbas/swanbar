@@ -459,7 +459,20 @@ check_staged_permissions "$engine"
   || die "the engine depends on files outside its own directory"
 required_plugins="$(tr -s '[:space:]' ' ' < "$res/required-plugins")"
 
-# The downloaded app, including its bundled copies, retains quarantine. Only
+# An OTA payload was authenticated against the pinned release key before staging
+# and its archive format carries no extended attributes. It is installed exactly
+# as verified: quarantine on it means it did not come from that path, so refuse
+# it rather than strip anything.
+if [ -n "$ota_id" ]; then
+  find -P "$app" -print0 > "$stage/app-paths" || die "could not enumerate the OTA application"
+  while IFS= read -r -d '' path; do
+    attrs="$(xattr -s "$path")" || die "could not read extended attributes on $path"
+    if grep -Fxq com.apple.quarantine <<< "$attrs"; then die "unexpected quarantine on the authenticated OTA application: $path"; fi
+  done < "$stage/app-paths"
+  rm -f "$stage/app-paths"
+fi
+
+# A manually installed app, including its bundled copies, retains quarantine. Only
 # the validated private copies that launchd or the engine will use are changed.
 for file in "$staged_jobs/"*; do clear_staged_quarantine "$file"; done
 find -P "$engine" -print0 > "$stage/engine-paths" || die "could not enumerate the engine"

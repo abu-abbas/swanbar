@@ -53,6 +53,9 @@ struct SoftwareUpdateSettings: View {
             HStack {
                 Button("Check for Updates") { check() }
                     .disabled(task != nil)
+                Button("Install From Files…") { chooseLocalUpdate() }
+                    .disabled(task != nil)
+                    .help("Install signed release files you downloaded, such as an unpublished release candidate. They must pass the same signature, version and SHA-256 checks as a published update.")
                 if let candidate, snapshot == nil {
                     Button("Download") { download(candidate) }
                         .disabled(task != nil)
@@ -118,6 +121,39 @@ struct SoftwareUpdateSettings: View {
         }
     }
 
+    /// Owner test path: signed assets from an unpublished release go through
+    /// the same production verifier and privileged installer.
+    private func chooseLocalUpdate() {
+        guard task == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a folder containing manifest.json, manifest.sig and the SwanBar OTA archive from a SwanBar release."
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        vpn.verifiedUpdate = nil
+        try? snapshot?.close()
+        snapshot = nil
+        let installedVersion = version
+        run {
+            guard let installedBuild = UInt64(build) else {
+                status = "This build does not support software updates."
+                return
+            }
+            status = "Verifying update files…"
+            let (candidate, file) = try await Task.detached {
+                try OTADownload.local(folder, installedBuild: installedBuild, installedVersion: installedVersion)
+            }.value
+            if Task.isCancelled {
+                try? file.close()
+                throw CancellationError()
+            }
+            vpn.verifiedUpdate = candidate
+            snapshot = file
+            status = "Update files verified."
+        }
+    }
+
     private func download(_ candidate: OTADownload.Candidate) {
         guard task == nil else { return }
         run {
@@ -152,6 +188,12 @@ struct SoftwareUpdateSettings: View {
             let result = await Task.detached {
                 Result { try EngineSetup.installUpdate(candidate, snapshot: snapshot) }
             }.value
+            if case .failure(let error) = result, Self.mayHaveChangedInstallation(error) {
+                // The app may have been replaced and restored. Re-verify and
+                // reconnect before Connect returns; only that check says the
+                // previous version is back.
+                vpn.beginRecoveryAfterFailedUpdate()
+            }
             try result.get()
             status = "Relaunching SwanBar…"
             NSApp.terminate(nil)
@@ -162,12 +204,27 @@ struct SoftwareUpdateSettings: View {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
     }
 
+    static func mayHaveChangedInstallation(_ error: Error) -> Bool {
+        switch error as? EngineSetup.InstallError {
+        case .cancelled, .updateNotStarted: false
+        default: true
+        }
+    }
+
     private func safeErrorDetails(_ error: Error) -> String {
         if let failure = error as? OTADownload.Failure { return failure.description }
         if let installation = error as? EngineSetup.InstallError {
             switch installation {
-            case .rollbackFailed: return "Recovery is pending. SwanBar kept recovery files. Contact support before retrying."
-            default: return "Installation or relaunch failed. If macOS blocked startup, wait for recovery and reopen SwanBar from Applications. Use Open Anyway only for the expected SwanBar build."
+            case .cancelled:
+                return "The update was cancelled before anything was installed."
+            case .updateNotStarted(let reason):
+                return "The update was not installed and nothing was changed. \(reason)"
+            case .updateRestored:
+                return "Startup confirmation failed and the installer reports it restored the previous version. SwanBar is verifying that version and reconnecting to its helper. If updating keeps failing, install the DMG from the official GitHub release."
+            case .rollbackFailed:
+                return "Recovery is pending. SwanBar kept recovery files. Contact support before retrying."
+            default:
+                return "The update did not complete and its outcome could not be confirmed. SwanBar is checking the installed version and its helper before VPN connections are allowed."
             }
         }
         let raw = error as NSError
@@ -193,6 +250,8 @@ struct SoftwareUpdateSettings: View {
                 status = "The latest release is missing its signed update metadata."
             } catch OTADownload.DownloadError.noPublishedRelease {
                 status = "No published updates are available."
+            } catch OTADownload.DownloadError.missingLocalAsset {
+                status = "The folder needs manifest.json, manifest.sig and the OTA archive named in the manifest."
             } catch OTADownload.DownloadError.missingReleaseAsset {
                 status = "An update file is missing from GitHub Releases."
             } catch OTAReleaseTrust.TrustError.productionKeyUnavailable {
