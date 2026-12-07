@@ -47,7 +47,7 @@ let package = Package(
             name: "SwanBarPresentation",
             path: "SwanBar",
             exclude: ["Assets.xcassets"],
-            sources: ["SwanMark.swift", "SwanMarkGeometry.swift", "SwanStatusImages.swift"]
+            sources: ["SwanMark.swift", "SwanMarkGeometry.swift", "SwanStatusImages.swift", "SwanBarLayout.swift"]
         ),
         .executableTarget(
             name: "SwanBarHelper",

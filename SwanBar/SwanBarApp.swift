@@ -193,6 +193,7 @@ struct SwanBarApp: App {
         _ = EngineSetup.ownCDHash()
         CommandLineMode.runIfRequested()
         AppLifecycle.shared.start()
+        AppearancePreference.applyStored()
     }
 
     private var viewModel: VPNViewModel? { lifecycle.viewModel }
@@ -216,9 +217,13 @@ struct SwanBarApp: App {
         }
         .menuBarExtraStyle(.window)
 
+        // Both windows are fixed width and resize vertically only (issue #17). SwiftUI sets
+        // the minimum from the content; FixedWidthWindow sets the matching native maximum.
         Window("VPN Diagnostics", id: "diagnostics") {
             if let viewModel { VPNDiagnosticsView().environment(viewModel) }
         }
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: WindowSizePolicy.diagnostics.width, height: WindowSizePolicy.diagnostics.defaultHeight)
 
         Window("SwanBar Settings", id: "settings") {
             if let viewModel {
@@ -227,7 +232,8 @@ struct SwanBarApp: App {
                     .environment(\.otaHandoverCompleted, lifecycle.completedUpdate)
             }
         }
-        .windowResizability(.contentSize)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: WindowSizePolicy.settings.width, height: WindowSizePolicy.settings.defaultHeight)
     }
 }
 
