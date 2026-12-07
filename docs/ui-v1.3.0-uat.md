@@ -33,6 +33,13 @@ For **Settings** (480 pt wide, initial 630 pt, minimum 400 pt) and **VPN Diagnos
 - Diagnostics pages: Overview, Connectivity, Throughput, History, Export. Metrics that were not measured read "Not measured", never 0. Throughput still needs the endpoint and confirmation and never runs by itself.
 - Run a test on one profile, switch to another: Overview, Connectivity and Throughput show only the active profile's reports, with their test time and VPN state at test time. Copy Redacted Report copies the report the page shows (the footer names it); History and Export copy the report picked in History.
 
+## Window focus and Dock icon (P1)
+
+- With Finder or another app in front, open Settings from the popover (footer, Manage Profiles… and the update arrow) and Diagnostics: the window opens in front of the other app and is focused.
+- Leave Settings open, switch to another app, then click Settings in the popover again: the existing window comes forward.
+- While Settings or Diagnostics is open, SwanBar shows in the Dock and in Command-Tab; clicking the Dock icon brings its window forward.
+- Close the last of those windows: the Dock icon and the app menu disappear and SwanBar stays in the menu bar; the VPN stays connected.
+
 ## Evidence for the PR
 
 - Screenshots in Light and Dark of the popover, Settings and each Diagnostics page.

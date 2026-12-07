@@ -47,7 +47,9 @@ final class FixedWidthWindowView: NSView {
         guard window !== configuredWindow else { return }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers = []
+        let previous = configuredWindow
         configuredWindow = window
+        if let previous { AppWindowPresence.windowClosed(previous) }
         guard let window else { return }
         configure(window)
         // SwiftUI may apply its default or restored size after the view attaches,
@@ -55,6 +57,7 @@ final class FixedWidthWindowView: NSView {
         DispatchQueue.main.async { [weak self, weak window] in
             guard let self, let window else { return }
             self.restore(window)
+            AppWindowPresence.windowShown(window, bringToFront: true)
         }
     }
 
@@ -73,6 +76,17 @@ final class FixedWidthWindowView: NSView {
                 MainActor.assumeIsolated { self?.windowChanged(note.name) }
             })
         }
+        // The Dock icon stays while a Settings or Diagnostics window is open (see AppWindowPresence).
+        observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak window] _ in
+            MainActor.assumeIsolated {
+                if let window { AppWindowPresence.windowClosed(window) }
+            }
+        })
+        observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak window] _ in
+            MainActor.assumeIsolated {
+                if let window { AppWindowPresence.windowShown(window, bringToFront: false) }
+            }
+        })
         observers.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                             object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.windowChanged(NSApplication.didChangeScreenParametersNotification) }

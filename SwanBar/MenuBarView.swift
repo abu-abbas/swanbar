@@ -44,7 +44,7 @@ struct MenuBarView: View {
             if let update = viewModel.verifiedUpdate, update.release.expiresAt > Date() {
                 Button {
                     viewModel.softwareUpdateNavigationRequest = UUID()
-                    openWindow(id: "settings")
+                    show("settings")
                 } label: {
                     Image(systemName: "arrow.down.circle")
                 }
@@ -148,7 +148,7 @@ struct MenuBarView: View {
                 }
             }
             Divider()
-            Button("Manage Profiles…") { openWindow(id: "settings") }
+            Button("Manage Profiles…") { show("settings") }
         } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -281,12 +281,18 @@ struct MenuBarView: View {
         }
     }
 
+    /// Opens Settings or Diagnostics in front of other apps.
+    private func show(_ id: String) {
+        openWindow(id: id)
+        AppWindowPresence.activateAfterOpening()
+    }
+
     // MARK: Footer
 
     private var footer: some View {
         HStack(spacing: 4) {
-            footerButton("Diagnostics", icon: "waveform.path.ecg") { openWindow(id: "diagnostics") }
-            footerButton("Settings", icon: "gearshape") { openWindow(id: "settings") }
+            footerButton("Diagnostics", icon: "waveform.path.ecg") { show("diagnostics") }
+            footerButton("Settings", icon: "gearshape") { show("settings") }
             Spacer()
             footerButton("Quit", icon: "power") { NSApplication.shared.terminate(nil) }
         }
