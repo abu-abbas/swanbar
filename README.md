@@ -129,12 +129,19 @@ download and owner release checks.
 
 
 The release build is ad-hoc signed and not notarized, so macOS blocks
-it on first launch. Allow it under System Settings → Privacy & Security → **Open Anyway**,
+the DMG install on first launch. Allow it under System Settings → Privacy & Security → **Open Anyway**,
 or remove the quarantine flag:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/SwanBar.app
 ```
+
+In-app updates that start from v1.2.4 or later install without quarantine,
+because the privileged helper has already verified the Ed25519 signature,
+SHA-256, archive and code signature of the new build. They do not ask for
+Open Anyway again. Updates that start from v1.2.3 or earlier still use the
+older installer: install v1.2.4 from the DMG once. See
+[OTA and Gatekeeper](docs/ota-gatekeeper-uat.md).
 
 ### Tests
 

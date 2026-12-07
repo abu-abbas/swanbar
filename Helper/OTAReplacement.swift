@@ -39,6 +39,9 @@ enum OTAReplacement {
                                                             attributes: [.posixPermissions: 0o700])
                     try baselineBytes(previous).write(to: directory.appendingPathComponent("predecessor"),
                                                      options: .withoutOverwriting)
+                    // Only this console user may confirm startup without the nonce.
+                    try Data("\(user)\n".utf8).write(to: directory.appendingPathComponent("authorized-user"),
+                                                     options: .withoutOverwriting)
                     let resources = URL(fileURLWithPath: PrivilegedPaths.installedApp)
                         .appendingPathComponent("Contents/Resources/Install")
                     try FileManager.default.copyItem(at: resources.appendingPathComponent("install.sh"),
@@ -50,9 +53,17 @@ enum OTAReplacement {
                     let replacing = try state.beginReplacement(transaction)
                     EngineManager.releaseInstallationLock(lease)
                     held = false
+                    report(OTAInstallOutcome.replacingMarker)
                     try installer(replacing, recovering: false, app: app)
                     let awaiting = try state.awaitHealth(replacing)
-                    try launch(user: user, transaction: awaiting.id)
+                    do {
+                        try launch(user: user, transaction: awaiting.id)
+                    } catch {
+                        // A refused launch (for example by Gatekeeper) still
+                        // leaves the same window for the user to open the
+                        // candidate from Applications. Do not roll back early.
+                        report("SwanBar OTA: the updated app could not be launched: \(error)")
+                    }
 
                     for _ in 0..<120 {
                         if let current = try state.pending(), current.id == transaction.id, current.phase == .healthy {
@@ -73,6 +84,7 @@ enum OTAReplacement {
                             // The authenticated startup may have won the race
                             // with a timeout. Report the durable outcome.
                             if try recover() { return }
+                            report(OTAInstallOutcome.restoredMarker)
                         } else {
                             try finish(directory)
                         }
@@ -82,6 +94,11 @@ enum OTAReplacement {
                 }
             }
         }
+    }
+
+    /// Progress for the app, which reads the coordinator's output.
+    private static func report(_ line: String) {
+        FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 
     static func watchdog(id: UUID) throws {
@@ -132,6 +149,32 @@ enum OTAReplacement {
         try verifyComponents(build: pending.build)
         try checkEngine()
         _ = try state.recordHealthy(pending)
+    }
+
+    /// A user may open the installed candidate themselves, so the launch argument
+    /// with the transaction nonce is not guaranteed to arrive. The XPC listener has
+    /// already required the candidate's CDHash; the transaction must still await
+    /// health and the caller must be the user who authorized the installation.
+    static func confirmPendingStartup(caller: uid_t) throws {
+        guard let pending = try state.pending(), pending.phase == .awaitingHealth,
+              try authorizedUser(pending.id) == caller else {
+            throw HelperFailure("No update is awaiting startup confirmation from this user.")
+        }
+        try confirmStartup(pending.id)
+    }
+
+    private static func authorizedUser(_ id: UUID) throws -> uid_t {
+        let file = workspace(id).appendingPathComponent("authorized-user")
+        var info = stat()
+        guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0,
+              info.st_mode & 0o022 == 0, info.st_size <= 16,
+              let text = try? String(contentsOf: file, encoding: .ascii),
+              let user = UInt32(text.trimmingCharacters(in: .newlines)), user >= 501 else {
+            // Transactions begun by an older coordinator carry no record and
+            // can only be confirmed with their launch nonce.
+            throw HelperFailure("This update can only be confirmed by the app the installer launched.")
+        }
+        return user
     }
 
     @discardableResult

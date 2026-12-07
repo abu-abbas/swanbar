@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 source_app="$(cd "${1:?pass the bundled app}" && pwd)"
-scenario="${2:?pass startup, recovery or legacy}"
-case "$scenario" in startup|recovery|legacy) ;; *) exit 2 ;; esac
+scenario="${2:?pass startup, recovery, gatekeeper or legacy}"
+case "$scenario" in startup|recovery|gatekeeper|legacy) ;; *) exit 2 ;; esac
 alternate="$(cd "${3:?pass the alternate engine}" && pwd)"
 original_id="$(cat "$source_app/Contents/Resources/Install/engine-id")"
 alternate_id="$(cat "$alternate/engine-id")"
@@ -16,11 +16,14 @@ installed=/Applications/SwanBar.app
 privileged="/Library/PrivilegedHelperTools/$label.helper"
 app_bin="$installed/Contents/MacOS/SwanBar"
 journal=/Library/SwanBar/updates/ota-journal.plist
+replacing_marker="SwanBar OTA transaction: replacing application"
+restored_marker="SwanBar OTA outcome: previous version restored"
 bounded() {
   python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], timeout=25))' "$@"
 }
 cleanup() {
   if [ "${fixture_keychain:-}" ]; then security delete-keychain "$fixture_keychain" >/dev/null 2>&1 || true; fi
+  if [ "${lease_holder_pid:-}" ]; then kill "$lease_holder_pid" 2>/dev/null || true; fi
   if [ "${download_server_pid:-}" ]; then kill "$download_server_pid" 2>/dev/null || true; fi
   if [ "${coordinator_pid:-}" ]; then sudo kill -KILL "$coordinator_pid" 2>/dev/null || true; fi
   bounded sudo -n launchctl bootout "system/$label.ota-recovery" >/dev/null 2>&1 || true
@@ -84,22 +87,6 @@ release() {
   mv "$archive" "$request/archive"
   chmod 600 "$request/"*
 }
-wait_for_install_lock() {
-  # The v1.2.2 helper refuses an install while anything holds the installer lock
-  # instead of waiting, so the legacy scenario waits here and logs the holder.
-  local lock="/var/run/$label.install.lock" holder=""
-  for i in {1..120}; do
-    holder="$(sudo cat "$lock" 2>/dev/null | tr -cd '0-9' || true)"
-    if [ -z "$holder" ] || ! sudo kill -0 "$holder" 2>/dev/null; then return 0; fi
-    if [ "$i" = 1 ]; then
-      echo "Waiting for the installer lock held by:"
-      ps -o pid,ppid,etime,command -p "$holder" || true
-    fi
-    sleep 0.5
-  done
-  echo "The installer lock stayed held by $holder." >&2
-  return 1
-}
 baseline() { sudo sed -n '1p' /Library/SwanBar/config/installed-release; }
 attempt() { sudo "$privileged" --ota-install "$1"; }
 stop_fixture_app() {
@@ -112,6 +99,48 @@ stop_fixture_app() {
   done
   echo "The fixture SwanBar process did not stop." >&2
   return 1
+}
+
+# The freshly bootstrapped helper can still hold the installation lock for
+# its own startup work right after setup. A user cannot start an update in
+# that moment; the CI request must not either.
+await_install_lock_free() {
+  install_lock=/var/run/io.github.abu-abbas.SwanBar.install.lock
+  for i in {1..120}; do
+    if ! sudo test -e "$install_lock"; then return; fi
+    holder="$(sudo cat "$install_lock" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$holder" =~ ^[0-9]+$ ]] && ! sudo kill -0 "$holder" 2>/dev/null; then return; fi
+    sleep 0.25
+  done
+  echo "The installation lock stayed held by: $(ps -o pid=,command= -p "$holder" 2>/dev/null || echo "$holder")" >&2
+  return 1
+}
+
+# The pinned v1.2.2 helper briefly takes the same lock for its own idle exit
+# and resolver work, and refuses an update that starts in that moment before
+# changing anything. Only that refusal is retried, after checking nothing
+# changed; any other result is returned for the scenario to judge.
+legacy_busy="SwanBar OTA: SwanBar setup or a VPN operation is already in progress."
+run_legacy_request() {
+  request_dir="$1"
+  for attempt_number in 1 2 3; do
+    await_install_lock_free
+    rm -f "$request_dir/legacy-result"
+    open -n -a "$installed" --args "--ota-ci-request=$request_dir"
+    for i in {1..240}; do
+      if [ -s "$request_dir/legacy-result" ]; then break; fi
+      sleep 0.5
+    done
+    if [ "$(cat "$request_dir/legacy-result" 2>/dev/null)" != "$legacy_busy" ]; then return 0; fi
+    test "$(baseline)" = 100
+    test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+    for i in {1..60}; do
+      if ! pgrep -x SwanBar >/dev/null; then break; fi
+      sleep 0.25
+    done
+    echo "The legacy helper was busy before the update started (attempt $attempt_number); nothing changed."
+    sleep 2
+  done
 }
 
 if [ "$scenario" = legacy ]; then
@@ -137,14 +166,10 @@ if [ "$scenario" = legacy ]; then
   xcrun swiftc "$work/legacy-fail.swift" -o "$work/legacy-failure/SwanBar.app/Contents/MacOS/SwanBar"
   codesign --force --sign - --options runtime "$work/legacy-failure/SwanBar.app"
   release "$work/legacy-failure/SwanBar.app" 1.2.3 101 "$work/legacy-failed-request"
-  wait_for_install_lock
-  open -n -a "$installed" --args "--ota-ci-request=$work/legacy-failed-request"
-  for i in {1..240}; do
-    if [ -s "$work/legacy-failed-request/legacy-result" ]; then break; fi
-    sleep 0.5
-  done
+  run_legacy_request "$work/legacy-failed-request"
   if ! grep -E "did not confirm successful startup|launchctl asuser failed" "$work/legacy-failed-request/legacy-result"; then
-    cat "$work/legacy-failed-request/legacy-result" || true
+    echo "Unexpected legacy failure result:" >&2
+    cat "$work/legacy-failed-request/legacy-result" >&2 || true
     exit 1
   fi
   test "$(baseline)" = 100
@@ -158,20 +183,15 @@ if [ "$scenario" = legacy ]; then
   done
   ! pgrep -x SwanBar >/dev/null
   echo "The legacy coordinator restored the exact v1.2.2 app, helper and engine after failed startup."
-  wait_for_install_lock
   release "$new_app" 1.2.3 101 "$work/request"
 
   # The app drives the legacy installer and terminates itself after its call
   # returns. No CI signal stands in for the old Settings termination path.
-  open -n -a "$installed" --args "--ota-ci-request=$work/request"
-  for i in {1..240}; do
-    if [ -s "$work/request/legacy-result" ]; then break; fi
-    sleep 0.5
-  done
+  run_legacy_request "$work/request"
   if ! grep -Fx committed "$work/request/legacy-result"; then
     if [ -f "$work/request/legacy-result" ]; then cat "$work/request/legacy-result"; fi
     sudo /usr/bin/log show --last 3m --style compact \
-      --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar"' || true
     exit 1
   fi
   predecessor="$(cat "$work/request/legacy-pid")"
@@ -240,6 +260,7 @@ for i in {1..20}; do
 done
 if attempt "$work/request" > "$work/active" 2>&1; then exit 1; fi
 grep -F "Disconnect the VPN" "$work/active"
+if grep -F "$replacing_marker" "$work/active"; then exit 1; fi
 sudo launchctl kill SIGTERM "system/$label.charon"
 for i in {1..40}; do
   if ! sudo launchctl print "system/$label.charon" | grep -q 'pid ='; then break; fi
@@ -250,6 +271,8 @@ cp -p "$work/request/archive" "$work/original"
 printf x >> "$work/request/archive"
 if attempt "$work/request" > "$work/tampered" 2>&1; then exit 1; fi
 grep -F "artifactSizeMismatch" "$work/tampered"
+# The app reports "nothing changed" only when replacement never began.
+if grep -F "$replacing_marker" "$work/tampered"; then exit 1; fi
 test "$(baseline)" = 100
 mv "$work/original" "$work/request/archive"
 
@@ -322,6 +345,15 @@ if ! attempt "$work/request"; then
     --predicate 'subsystem == "io.github.abu-abbas.SwanBar" AND category == "OTAStartup"' || true
   exit 1
 fi
+# The coordinator installs the authenticated candidate without quarantine,
+# so Gatekeeper does not ask the user to approve a build that root verified.
+assert_no_quarantine() {
+  if xattr -rl "$installed" | grep -F com.apple.quarantine; then
+    echo "The OTA-installed application carries quarantine." >&2
+    return 1
+  fi
+}
+assert_no_quarantine
 # The successor must have acknowledged while the predecessor was alive.
 kill -0 "$predecessor_pid"
 # In production the predecessor terminates when its install call returns.
@@ -412,6 +444,8 @@ test_startup() {
   release "$work/bad-engine/SwanBar.app" 1.0.3 103 "$work/engine-request"
   if attempt "$work/engine-request" > "$work/failed-engine" 2>&1; then exit 1; fi
   grep -F "charon didn't load the ota-ci-missing-plugin plugin" "$work/failed-engine"
+  grep -F "$replacing_marker" "$work/failed-engine"
+  grep -F "$restored_marker" "$work/failed-engine"
   test "$(baseline)" = 101
   assert_restored_engine
   "$app_bin" --helper-self-test
@@ -424,9 +458,34 @@ test_startup() {
   codesign --force --sign - --options runtime "$work/broken/SwanBar.app"
   replace_fixture_icon "$work/broken/SwanBar.app"
   release "$work/broken/SwanBar.app" 1.0.2 102 "$work/bad-request"
+  # A real predecessor process connects to the helper before the update and
+  # keeps running from its replaced bundle. After rollback it must reconnect
+  # itself, as the app does, without a restart, setup or credentials.
+  mkfifo "$work/recovery-gate"
+  "$app_bin" --post-update-recovery < "$work/recovery-gate" > "$work/recovery-check" 2>&1 &
+  recovery_check=$!
+  exec 7> "$work/recovery-gate"
+  for i in {1..80}; do
+    if grep -Fxq connected "$work/recovery-check"; then break; fi
+    kill -0 "$recovery_check" 2>/dev/null || break
+    sleep 0.25
+  done
+  if ! grep -Fxq connected "$work/recovery-check"; then cat "$work/recovery-check"; exit 1; fi
   if attempt "$work/bad-request" > "$work/failed-startup" 2>&1; then exit 1; fi
   cat "$work/failed-startup"
   grep -E "launchctl asuser failed|did not confirm successful startup" "$work/failed-startup"
+  grep -F "$restored_marker" "$work/failed-startup"
+  exec 7>&-
+  recovery_result=0
+  wait "$recovery_check" || recovery_result=$?
+  cat "$work/recovery-check"
+  if [ "$recovery_result" != 0 ]; then
+    sudo /usr/bin/log show --last 3m --style compact \
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar"' || true
+    exit 1
+  fi
+  grep -E '^recovery: recovered\(attempt: [0-9]+\)$' "$work/recovery-check"
+  echo "The predecessor process reconnected to the helper after rollback without a restart."
   test "$(baseline)" = 101
   assert_restored_engine
   sudo plutil -extract acceptedBuild raw -o - "$journal" | grep -Fx 101
@@ -646,7 +705,141 @@ test_recovery() {
   echo "The normal helper resumed committed engine pruning after confirmed deregistration."
 }
 
+# Simulated Gatekeeper: macOS refusing the coordinated launch is modelled by
+# holding the successor's handover lease, so the app started with the
+# transaction argument exits without confirming, as a blocked launch would.
+# The real predecessor GUI stays alive throughout, as in production.
+# Physical Gatekeeper assessment is covered by docs/ota-gatekeeper-uat.md.
+test_gatekeeper() {
+  pending_phase() { sudo plutil -extract pending.phase raw -o - "$journal" 2>/dev/null || true; }
+  lease_dir="$(getconf DARWIN_USER_TEMP_DIR)"
+  hold_handover_lease() {
+    rm -f "$work/lease-held"
+    python3 -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").write("held\n")
+time.sleep(600)
+' "${lease_dir%/}/io.github.abu-abbas.SwanBar.handover.lock" "$work/lease-held" &
+    lease_holder_pid=$!
+    for i in {1..40}; do
+      if [ -s "$work/lease-held" ]; then return; fi
+      sleep 0.25
+    done
+    return 1
+  }
+  release_handover_lease() {
+    kill "$lease_holder_pid"
+    wait "$lease_holder_pid" 2>/dev/null || true
+    lease_holder_pid=
+  }
+  open -a "$installed"
+  for i in {1..60}; do
+    predecessor_pid="$(pgrep -x SwanBar || true)"
+    if [[ "$predecessor_pid" =~ ^[0-9]+$ ]] &&
+       lsof -a -p "$predecessor_pid" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null; then break; fi
+    sleep 0.25
+  done
+  [[ "$predecessor_pid" =~ ^[0-9]+$ ]]
+
+  # Late approval: the launch stays blocked for the whole window. The update
+  # rolls back, and opening SwanBar afterwards must not install anything.
+  mkdir "$work/late"
+  # Like the other failed candidates, carry the alternate engine so the
+  # check below proves the exact preceding engine directory came back.
+  stage_app "$work/late/SwanBar.app" 1.0.7 107 alternate
+  release "$work/late/SwanBar.app" 1.0.7 107 "$work/late-request"
+  hold_handover_lease
+  if attempt "$work/late-request" > "$work/late-install" 2>&1; then
+    echo "The update committed without startup confirmation." >&2
+    exit 1
+  fi
+  cat "$work/late-install"
+  grep -F "did not confirm successful startup" "$work/late-install"
+  grep -F "$replacing_marker" "$work/late-install"
+  grep -F "$restored_marker" "$work/late-install"
+  release_handover_lease
+  open -a "$installed"
+  sleep 2
+  await_only_app "$predecessor_pid"
+  test "$(baseline)" = 101
+  # The regular helper finishes restored cleanup after the watchdog exits.
+  for i in {1..200}; do
+    if [ -z "$(pending_phase)" ] && [ ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then break; fi
+    sleep 0.25
+  done
+  if [ -n "$(pending_phase)" ] || [ -e "/Library/LaunchDaemons/$label.ota-recovery.plist" ]; then
+    echo "Late-approval rollback did not finish: phase '$(pending_phase)'" >&2
+    exit 1
+  fi
+  assert_restored_engine
+  assert_no_quarantine
+  echo "A launch approved after the window left the restored version and its process in place."
+
+  # Blocked coordinated launch inside the window, then the user opens
+  # SwanBar from Applications while the predecessor is still running.
+  mkdir "$work/gatekeeper"
+  stage_app "$work/gatekeeper/SwanBar.app" 1.0.8 108
+  release "$work/gatekeeper/SwanBar.app" 1.0.8 108 "$work/gatekeeper-request"
+  hold_handover_lease
+  attempt "$work/gatekeeper-request" > "$work/gatekeeper-install" 2>&1 &
+  gatekeeper_installer=$!
+  for i in {1..150}; do
+    if [ "$(pending_phase)" = awaitingHealth ]; then break; fi
+    kill -0 "$gatekeeper_installer" 2>/dev/null || break
+    sleep 0.2
+  done
+  if [ "$(pending_phase)" != awaitingHealth ]; then cat "$work/gatekeeper-install"; exit 1; fi
+  assert_no_quarantine
+  # The coordinated launch could not take its turn; only the predecessor runs.
+  for i in {1..60}; do
+    if [ "$(pgrep -x SwanBar || true)" = "$predecessor_pid" ]; then break; fi
+    sleep 0.25
+  done
+  test "$(pgrep -x SwanBar)" = "$predecessor_pid"
+  test "$(pending_phase)" = awaitingHealth
+  # A launch of another build outside Applications must not confirm.
+  bounded "$work/old/SwanBar.app/Contents/MacOS/SwanBar" || true
+  test "$(pending_phase)" = awaitingHealth
+  release_handover_lease
+  # LaunchServices may start the new bundle or reopen the running
+  # predecessor, which then starts the installed build. Either must confirm.
+  open -a "$installed"
+  if ! wait "$gatekeeper_installer"; then
+    cat "$work/gatekeeper-install"
+    sudo /usr/bin/log show --last 3m --style compact \
+      --predicate 'subsystem == "io.github.abu-abbas.SwanBar"' || true
+    exit 1
+  fi
+  test "$(baseline)" = 108
+  test -z "$(pending_phase)"
+  test ! -e "/Library/LaunchDaemons/$label.ota-recovery.plist"
+  # In production the predecessor terminates when its install call returns.
+  kill -0 "$predecessor_pid"
+  kill -TERM "$predecessor_pid"
+  for i in {1..80}; do
+    confirmed_pid="$(pgrep -x SwanBar || true)"
+    if [[ "$confirmed_pid" =~ ^[0-9]+$ ]] && [ "$confirmed_pid" != "$predecessor_pid" ] &&
+       lsof -a -p "$confirmed_pid" -Fn | grep -F 'io.github.abu-abbas.SwanBar.gui.lock' >/dev/null; then break; fi
+    sleep 0.25
+  done
+  [[ "$confirmed_pid" =~ ^[0-9]+$ ]]
+  test "$confirmed_pid" != "$predecessor_pid"
+  open -n -a "$installed"
+  sleep 1
+  await_only_app "$confirmed_pid"
+  cmp "$work/gatekeeper/SwanBar.app/Contents/MacOS/SwanBar" "$app_bin"
+  assert_no_quarantine
+  assert_user_data
+  "$app_bin" --engine-status
+  "$app_bin" --helper-self-test
+  stop_fixture_app
+  echo "A blocked coordinated launch was confirmed by opening SwanBar from Applications with the predecessor running."
+}
+
 case "$scenario" in
   startup) test_startup ;;
   recovery) test_recovery ;;
+  gatekeeper) test_gatekeeper ;;
 esac

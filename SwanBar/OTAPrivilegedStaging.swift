@@ -30,14 +30,16 @@ public nonisolated enum OTAPrivilegedStaging {
         try OTAArchive.extract(snapshot, into: staging)
         let app = staging.appendingPathComponent("SwanBar.app", isDirectory: true)
         try OTAApplication.validate(at: app, release: release)
-        // The archive format intentionally carries no xattrs. Mark the downloaded
-        // replacement here so installation does not remove Gatekeeper's protection.
-        let timestamp = String(Int(Date().timeIntervalSince1970), radix: 16)
-        let quarantine = Data("0083;\(timestamp);SwanBar;".utf8)
-        let marked = quarantine.withUnsafeBytes {
-            setxattr(app.path, "com.apple.quarantine", $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        // The archive format carries no xattrs, so the authenticated candidate is
+        // never quarantined. Trust in it comes from the pinned Ed25519 manifest,
+        // the exact SHA-256 artifact and the strict nested signature check above,
+        // the same chain that already authorizes the helper and engine as root.
+        // Quarantining it made Gatekeeper block every ad-hoc OTA build until the
+        // bounded startup window rolled the update back. The installer refuses
+        // any OTA payload that carries quarantine, so nothing is ever stripped.
+        guard getxattr(app.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) < 0, errno == ENOATTR else {
+            throw StagingError.quarantine
         }
-        guard marked == 0 else { throw StagingError.quarantine }
         return try action(release, app)
     }
 

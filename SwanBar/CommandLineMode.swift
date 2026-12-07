@@ -6,6 +6,9 @@
 //
 //    SwanBar --engine-status      prints whether the helper and engine match this build
 //    SwanBar --helper-self-test   asks the helper to start charon, check it, and stop it
+//    SwanBar --post-update-recovery  connects to the helper, waits for stdin to close
+//                                   (CI fails an update meanwhile), then runs the app's
+//                                   post-rollback recovery on that same process
 //    SwanBar --legacy-cleanup     removes swanbar.conf older versions left in Homebrew's folder
 //
 //  Each exits 0 on success and 1 otherwise. They go through the same helper connection and
@@ -22,6 +25,9 @@ nonisolated enum CommandLineMode {
         }
         if arguments.contains("--helper-self-test") {
             exit(helperSelfTest())
+        }
+        if arguments.contains("--post-update-recovery") {
+            exit(postUpdateRecovery())
         }
         if arguments.contains("--legacy-cleanup") {
             exit(legacyCleanup())
@@ -57,6 +63,29 @@ nonisolated enum CommandLineMode {
             return 0
         case .failure(let error):
             print("self-test failed: \(error)")
+            return 1
+        }
+    }
+
+    /// Holds a connection opened before a failed update, then proves this
+    /// same process reconnects after rollback without a restart.
+    private static func postUpdateRecovery() -> Int32 {
+        switch wait({ try await HelperClient.shared.status() }) {
+        case .success:
+            print("connected")
+            fflush(stdout)
+        case .failure(let error):
+            print("helper: \(error)")
+            return 1
+        }
+        _ = FileHandle.standardInput.readDataToEndOfFile()
+        switch wait({ try await OTAPostRollbackRecovery.live().run() }) {
+        case .success(let outcome):
+            print("recovery: \(outcome)")
+            if case .recovered = outcome { return 0 }
+            return 1
+        case .failure(let error):
+            print("recovery failed: \(error)")
             return 1
         }
     }

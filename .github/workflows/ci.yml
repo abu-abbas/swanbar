@@ -324,7 +324,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [startup, recovery, legacy]
+        scenario: [startup, recovery, gatekeeper, legacy]
     steps:
       - uses: actions/checkout@v6
       - name: Select newest Xcode
