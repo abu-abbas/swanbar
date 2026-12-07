@@ -2,7 +2,7 @@
 # Run inside the Alpine build container. The initramfs runs directly in QEMU.
 set -eu
 set -o pipefail
-apk add --no-cache busybox-extras cpio iproute2 kmod linux-virt=6.18.66-r0 strongswan=5.9.14-r3
+apk add --no-cache busybox-extras cpio iproute2 kmod linux-virt=6.18.67-r0 strongswan=5.9.14-r3
 cp /src/vpn-gateway-init.sh /init
 chmod 755 /init
 
