@@ -24,6 +24,12 @@ nonisolated struct DiagnosticReport: Codable, Identifiable, Sendable {
     var serviceTLSMilliseconds: Double?
     var serviceFirstByteMilliseconds: Double?
     var transferredBytes: Int?
+    /// Throughput only, all optional so reports saved by earlier versions still decode.
+    var httpStatus: Int?
+    var curlExitCode: Int?
+    /// A `SampleQuality` raw value. Stored as text so a value from a newer version can't make
+    /// the whole local history unreadable.
+    var sampleQuality: String?
     var appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
     var platformVersion = ProcessInfo.processInfo.operatingSystemVersionString
 
@@ -36,7 +42,10 @@ nonisolated struct DiagnosticReport: Codable, Identifiable, Sendable {
             serviceTCPMilliseconds.map { String(format: "Internal TCP setup: %.1f ms", $0) },
             serviceTLSMilliseconds.map { String(format: "Internal TLS handshake: %.1f ms", $0) },
             serviceFirstByteMilliseconds.map { String(format: "Internal time to first byte: %.1f ms", $0) },
-            transferredBytes.map { "Measured payload: \($0) bytes" },
+            transferredBytes.map { "Measured payload: \($0) bytes (\(VPNDiagnostics.binaryBytes($0)))" },
+            sampleQuality.flatMap(SampleQuality.init(rawValue:)).map { "Sample: \($0.title)" },
+            httpStatus.map { "HTTP status: \($0)" },
+            curlExitCode.map { "curl exit code: \($0)" },
             latency.map { String(format: "Latency: %.1f ms", $0) },
             loss.map { String(format: "Packet loss: %.0f%%", $0) },
             jitter.map { String(format: "Jitter: %.1f ms", $0) },
@@ -48,6 +57,196 @@ nonisolated struct DiagnosticReport: Codable, Identifiable, Sendable {
         ].compactMap { $0 }
         return (["SwanBar VPN Diagnostics", date.ISO8601Format(), "SwanBar \(appVersion) · \(platformVersion)", connected ? "VPN connected" : "VPN inactive"]
             + checks.map { "\($0.name): \($0.outcome)" } + metrics).joined(separator: "\n")
+    }
+
+    /// Fills in one throughput transfer. The rate is kept for a small sample too, with its quality,
+    /// because a small transfer that completed is not a failed request.
+    mutating func record(_ transfer: TransferResult, upload: Bool) {
+        transferredBytes = transfer.bytes
+        httpStatus = transfer.httpStatus
+        curlExitCode = transfer.curlExitCode
+        sampleQuality = transfer.quality?.rawValue
+        if upload { uploadMbps = transfer.rateMbps } else { downloadMbps = transfer.rateMbps }
+        checks.append(.init(name: upload ? "Upload" : "Download", outcome: transfer.summary))
+    }
+
+    var quality: SampleQuality? { sampleQuality.flatMap(SampleQuality.init(rawValue:)) }
+
+    /// A redirect or error status that explains why nothing was measured.
+    private var errorStatus: Int? { httpStatus.flatMap { $0 >= 300 ? $0 : nil } }
+
+    /// The status line shown after a throughput test finishes.
+    var throughputMessage: String {
+        guard downloadMbps != nil || uploadMbps != nil else {
+            return errorStatus.map { "Transfer stopped at HTTP \($0)." } ?? "Measurement unavailable."
+        }
+        switch quality {
+        case .insufficient: return "Transfer complete. Sample too small to estimate capacity."
+        case .lowConfidence: return "Transfer complete. Low-confidence sample."
+        case .adequate, nil: return "Measurement complete."
+        }
+    }
+
+    /// The short result History lists for a throughput test.
+    var throughputListing: String {
+        guard let rate = uploadMbps ?? downloadMbps, rate.isFinite else {
+            return errorStatus.map { "HTTP \($0)" } ?? "Unavailable"
+        }
+        let value = String(format: "%.2f Mbps", rate)
+        return quality?.qualifier.map { "\(value) (\($0))" } ?? value
+    }
+}
+
+/// How curl's run of one throughput transfer ended, before its output is read.
+nonisolated enum TransferExecution: Sendable {
+    case finished(ProcessResult)
+    /// curl outlived its own --max-time plus a grace period and was stopped.
+    case timedOut
+    /// curl could not be started at all.
+    case failedToRun
+}
+
+/// What happened to the request itself. How much a completed transfer says about capacity is
+/// `SampleQuality`, kept apart so a small but successful transfer never reads as a failure.
+nonisolated enum TransferOutcome: Equatable, Sendable {
+    case completed
+    case httpFailure(Int)
+    case redirectRejected
+    case unexpectedResponse
+    case timedOut
+    case dnsFailure
+    case connectFailure
+    case tlsFailure
+    case byteLimitExceeded
+    /// curl stopped with an exit status this page doesn't name. The status is kept, the reason isn't guessed.
+    case curlStopped(Int32)
+    case processFailure
+    case unsupportedLimits
+
+    var summary: String {
+        switch self {
+        case .completed: "Transfer complete"
+        case .httpFailure(let code): "Endpoint answered HTTP \(code)\(Self.meaning(of: code)). Nothing was measured."
+        case .redirectRejected: "Endpoint redirected. Redirects aren't followed; enter the final HTTPS URL."
+        case .unexpectedResponse: "Endpoint did not complete the bounded transfer"
+        case .timedOut: "Timed out before the transfer finished"
+        case .dnsFailure: "DNS resolution failed"
+        case .connectFailure: "Connection refused or unreachable"
+        case .tlsFailure: "TLS verification or negotiation failed"
+        case .byteLimitExceeded: "Transfer exceeded the byte limit"
+        case .curlStopped(let code): "curl stopped with exit code \(code)\(Self.curlMeaning(of: code))"
+        case .processFailure: "curl could not be run"
+        case .unsupportedLimits: "Unsupported transfer limits"
+        }
+    }
+
+    /// Standard meanings of the statuses an authorized endpoint most often answers with.
+    static func meaning(of status: Int) -> String {
+        switch status {
+        case 400: " (bad request)"
+        case 401: " (authentication required)"
+        case 403: " (forbidden)"
+        case 404: " (not found)"
+        case 405: " (method not allowed)"
+        case 408: " (request timeout)"
+        case 413: " (payload too large)"
+        case 416: " (range not satisfiable)"
+        case 429: " (too many requests)"
+        case 500...599: " (server error)"
+        default: ""
+        }
+    }
+
+    /// curl's documented meanings for exit statuses a bounded HTTPS transfer can end with.
+    static func curlMeaning(of code: Int32) -> String {
+        switch code {
+        case 16: " (HTTP/2 framing error)"
+        case 18: " (partial transfer)"
+        case 22: " (HTTP error)"
+        case 23: " (write error)"
+        case 52: " (empty reply)"
+        case 55: " (send failed)"
+        case 56: " (receive failed)"
+        case 92: " (HTTP/2 stream error)"
+        default: ". Reason unknown."
+        }
+    }
+}
+
+/// How much one completed transfer says about capacity. A small or short transfer is mostly
+/// connection setup, TLS, request latency and the server's own time, so its rate is reported
+/// but labelled. See docs/diagnostics-throughput.md for where the thresholds come from.
+nonisolated enum SampleQuality: String, Codable, Sendable {
+    case adequate, lowConfidence, insufficient
+
+    /// Below this a transfer fits in TCP's first few slow-start round trips.
+    static let insufficientBelowBytes = 65_536
+    /// A sample counts as adequate from this size and this duration on.
+    static let adequateFromBytes = 1_048_576
+    static let adequateFromSeconds = 1.0
+
+    init(bytes: Int, seconds: Double) {
+        if bytes < Self.insufficientBelowBytes {
+            self = .insufficient
+        } else if bytes < Self.adequateFromBytes || seconds < Self.adequateFromSeconds {
+            self = .lowConfidence
+        } else {
+            self = .adequate
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .adequate: "Adequate sample"
+        case .lowConfidence: "Low-confidence sample (under 1 MiB or under 1 s)"
+        case .insufficient: "Insufficient sample to estimate capacity (under 64 KiB)"
+        }
+    }
+
+    /// For the Sample row on the Throughput page.
+    var label: String {
+        switch self {
+        case .adequate: "Adequate"
+        case .lowConfidence: "Low confidence (under 1 MiB or 1 s)"
+        case .insufficient: "Too small to estimate capacity (under 64 KiB)"
+        }
+    }
+
+    /// Short form for lists, or nil when the rate needs no qualifier.
+    var qualifier: String? {
+        switch self {
+        case .adequate: nil
+        case .lowConfidence: "low confidence"
+        case .insufficient: "small sample"
+        }
+    }
+}
+
+/// One bounded transfer: what happened, and the measurement when it completed.
+nonisolated struct TransferResult: Equatable, Sendable {
+    var outcome: TransferOutcome
+    var httpStatus: Int?
+    var curlExitCode: Int?
+    var rateMbps: Double?
+    var bytes: Int?
+    var seconds: Double?
+    var quality: SampleQuality?
+
+    /// The fixed-vocabulary line the report keeps. No URL, stderr, header or body enters it.
+    var summary: String {
+        switch outcome {
+        case .completed:
+            let status = httpStatus.map { " (HTTP \($0))" } ?? ""
+            return "Transfer complete\(status). \(quality?.title ?? "Sample unrated"). IPsec traversal unverified."
+        case .redirectRejected:
+            let status = httpStatus.map { " (HTTP \($0))" } ?? ""
+            return "Endpoint redirected\(status). Redirects aren't followed; enter the final HTTPS URL."
+        case .unexpectedResponse:
+            return httpStatus.map { "Endpoint answered HTTP \($0) without completing the bounded transfer" }
+                ?? outcome.summary
+        default:
+            return outcome.summary
+        }
     }
 }
 
@@ -237,6 +436,13 @@ nonisolated enum VPNDiagnostics {
         "--connect-timeout", "4", "--output", "/dev/null",
     ]
 
+    /// Binary units for payload sizes, as the byte limit is set in MiB.
+    static func binaryBytes(_ bytes: Int) -> String {
+        if bytes < 1_024 { return "\(bytes) bytes" }
+        if bytes < 1_048_576 { return String(format: "%.1f KiB", Double(bytes) / 1_024) }
+        return String(format: "%.2f MiB", Double(bytes) / 1_048_576)
+    }
+
     static func curlFailure(_ exit: Int32?) -> String {
         switch exit {
         case 6: return "DNS resolution failed"
@@ -244,13 +450,15 @@ nonisolated enum VPNDiagnostics {
         case 28, nil: return "Timed out or unavailable"
         case 35, 51, 58, 59, 60, 77, 83, 90, 91: return "TLS verification or negotiation failed"
         case 63: return "Transfer exceeded the byte limit"
-        default: return "No qualitative result"
+        case let code?: return TransferOutcome.curlStopped(code).summary
         }
     }
 
+    /// Runs one bounded transfer the user confirmed. `executable` exists only so tests can stand in
+    /// a process that fails to start; the app always runs /usr/bin/curl.
     static func transfer(_ url: URL, upload: Bool, seconds: Int, mebibytes: Int, temporaryRoot: URL = FileManager.default.temporaryDirectory,
-                         caCertificate: URL? = nil) async throws -> (rate: Double?, bytes: Int?, outcome: String) {
-        guard (4...20).contains(seconds), (1...8).contains(mebibytes) else { return (nil, nil, "Unsupported transfer limits") }
+                         caCertificate: URL? = nil, executable: String = "/usr/bin/curl") async throws -> TransferResult {
+        guard (4...20).contains(seconds), (1...8).contains(mebibytes) else { return TransferResult(outcome: .unsupportedLimits) }
         let limit = mebibytes * 1_048_576
         var arguments = curlOptions + ["--fail", "--max-time", String(seconds), "--max-filesize", String(limit)]
         if let caCertificate { arguments += ["--cacert", caCertificate.path] }
@@ -262,22 +470,91 @@ nonisolated enum VPNDiagnostics {
                                                     attributes: [.posixPermissions: 0o700])
             created = true
             let payload = temporary.appendingPathComponent("sample")
-            try Data(repeating: 0, count: 1_048_576).write(to: payload, options: .withoutOverwriting)
+            try Data(repeating: 0, count: uploadBytes).write(to: payload, options: .withoutOverwriting)
             arguments += ["--request", "PUT", "--header", "Content-Type: application/octet-stream",
-                          "--data-binary", "@\(payload.path)", "--write-out", "%{http_code} %{size_upload} %{speed_upload}"]
+                          "--data-binary", "@\(payload.path)",
+                          "--write-out", "%{http_code} %{size_upload} %{speed_upload} %{time_total}"]
         } else {
-            arguments += ["--range", "0-\(limit - 1)", "--write-out", "%{http_code} %{size_download} %{speed_download}"]
+            arguments += ["--range", "0-\(limit - 1)",
+                          "--write-out", "%{http_code} %{size_download} %{speed_download} %{time_total}"]
         }
-        let result = try await command("/usr/bin/curl", arguments + ["--url", url.absoluteString], seconds: TimeInterval(seconds + 2))
-        guard let result, result.exitCode == 0 else { return (nil, nil, curlFailure(result?.exitCode)) }
+        let execution = try await run(executable, arguments + ["--url", url.absoluteString],
+                                      seconds: TimeInterval(seconds + 2))
+        return classify(execution, upload: upload, limit: limit)
+    }
+
+    static let uploadBytes = 1_048_576
+
+    /// Turns what curl reported into a result. Only curl's exit status and the four numbers
+    /// of its write-out are read: never stderr, the response body or headers.
+    static func classify(_ execution: TransferExecution, upload: Bool, limit: Int) -> TransferResult {
+        let result: ProcessResult
+        switch execution {
+        case .timedOut: return TransferResult(outcome: .timedOut)
+        case .failedToRun: return TransferResult(outcome: .processFailure)
+        case .finished(let finished): result = finished
+        }
         let fields = result.stdout.split(separator: " ")
-        guard fields.count == 3, let code = Int(fields[0]),
-              upload ? (200...299).contains(code) : [200, 206].contains(code),
-              let bytes = Int(fields[1]), upload ? bytes == 1_048_576 : (1...limit).contains(bytes),
-              let rate = Double(fields[2]), rate.isFinite, rate > 0 else {
-            return (nil, nil, "Endpoint did not complete the bounded transfer")
+        // curl writes "000" when no response arrived; a status is only kept when it is a real one.
+        let status = fields.first.flatMap { Int($0) }.flatMap { (100...599).contains($0) ? $0 : nil }
+        var outcome: TransferOutcome
+        switch result.exitCode {
+        case 0: outcome = .completed
+        case 6: outcome = .dnsFailure
+        case 7: outcome = .connectFailure
+        case 22: outcome = status.map { TransferOutcome.httpFailure($0) } ?? TransferOutcome.curlStopped(22)
+        case 28: outcome = .timedOut
+        case 35, 51, 58, 59, 60, 77, 83, 90, 91: outcome = .tlsFailure
+        case 63: outcome = .byteLimitExceeded
+        default: outcome = .curlStopped(result.exitCode)
         }
-        return (rate * 8 / 1_000_000, bytes, "Measured. IPsec traversal unverified.")
+        var transfer = TransferResult(outcome: outcome, httpStatus: status,
+                                      curlExitCode: result.exitCode == 0 ? nil : Int(result.exitCode))
+        guard outcome == .completed else { return transfer }
+
+        guard fields.count == 4, let status else {
+            transfer.outcome = .unexpectedResponse
+            return transfer
+        }
+        if (300...399).contains(status) {
+            transfer.outcome = .redirectRejected
+            return transfer
+        }
+        guard let bytes = Int(fields[1]), let rate = Double(fields[2]), let total = Double(fields[3]),
+              upload ? (200...299).contains(status) : [200, 206].contains(status),
+              upload ? bytes == uploadBytes : (1...limit).contains(bytes),
+              rate.isFinite, rate > 0, total.isFinite, total > 0 else {
+            transfer.outcome = .unexpectedResponse
+            return transfer
+        }
+        transfer.bytes = bytes
+        transfer.rateMbps = rate * 8 / 1_000_000
+        transfer.seconds = total
+        transfer.quality = SampleQuality(bytes: bytes, seconds: total)
+        return transfer
+    }
+
+    /// Like `command`, but keeps "curl ran past its deadline" apart from "curl never ran".
+    private static func run(_ path: String, _ arguments: [String], seconds: TimeInterval) async throws -> TransferExecution {
+        try Task.checkCancellation()
+        let worker = Task.detached { () -> TransferExecution in
+            do {
+                return .finished(try ProcessRunner.run(path, arguments, timeout: seconds,
+                                                       environment: ["LC_ALL": "C"], outputLimit: 8_192,
+                                                       cancellation: { Task.isCancelled }, terminationGrace: 0.15))
+            } catch is ProcessRunnerError {
+                return .timedOut
+            } catch {
+                return .failedToRun
+            }
+        }
+        let execution = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        try Task.checkCancellation()
+        return execution
     }
 
     private static func command(_ path: String, _ arguments: [String], seconds: TimeInterval) async throws -> ProcessResult? {

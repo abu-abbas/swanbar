@@ -38,8 +38,9 @@ final class VPNDiagnosticsTests: XCTestCase {
     func testInvalidTransferLimitsAreRejectedBeforeNetworkUse() async throws {
         let endpoint = try XCTUnwrap(VPNDiagnostics.throughputURL("https://example.invalid/"))
         let result = try await VPNDiagnostics.transfer(endpoint, upload: true, seconds: 200, mebibytes: 8)
-        XCTAssertNil(result.rate)
-        XCTAssertEqual(result.outcome, "Unsupported transfer limits")
+        XCTAssertNil(result.rateMbps)
+        XCTAssertEqual(result.outcome, .unsupportedLimits)
+        XCTAssertEqual(result.summary, "Unsupported transfer limits")
         XCTAssertEqual(VPNDiagnostics.curlFailure(6), "DNS resolution failed")
         XCTAssertEqual(VPNDiagnostics.curlFailure(60), "TLS verification or negotiation failed")
     }
@@ -73,5 +74,112 @@ final class VPNDiagnosticsTests: XCTestCase {
         XCTAssertTrue(report.summary.contains("route unverified"))
         let decoded = try JSONDecoder().decode(DiagnosticReport.self, from: JSONEncoder().encode(report))
         XCTAssertEqual(decoded.downloadMbps, 12)
+    }
+
+    // MARK: Throughput classification (issue #21)
+
+    private func finished(_ exit: Int32, _ writeOut: String, upload: Bool = false) -> TransferResult {
+        VPNDiagnostics.classify(.finished(ProcessResult(exitCode: exit, stdout: writeOut, stderr: "private detail")),
+                                upload: upload, limit: 8 * 1_048_576)
+    }
+
+    func testSmallHTTP200IsACompletedTransferWithAnInsufficientSample() {
+        // The 1,046-byte JSON answer from issue #21, with curl's own numbers from the owner's terminal.
+        let result = finished(0, "200 1046 2672 0.391433")
+        XCTAssertEqual(result.outcome, .completed)
+        XCTAssertEqual(result.httpStatus, 200)
+        XCTAssertNil(result.curlExitCode)
+        XCTAssertEqual(result.bytes, 1_046)
+        XCTAssertEqual(try XCTUnwrap(result.rateMbps), 0.021376, accuracy: 0.000001)
+        XCTAssertEqual(result.quality, .insufficient)
+        XCTAssertTrue(result.summary.hasPrefix("Transfer complete (HTTP 200)."))
+    }
+
+    func testSampleQualityThresholds() {
+        XCTAssertEqual(SampleQuality(bytes: 65_535, seconds: 5), .insufficient)
+        XCTAssertEqual(SampleQuality(bytes: 301_208, seconds: 0.552313), .lowConfidence)
+        XCTAssertEqual(SampleQuality(bytes: 8 * 1_048_576, seconds: 0.5), .lowConfidence)
+        XCTAssertEqual(SampleQuality(bytes: 1_048_576, seconds: 1), .adequate)
+        // The JPEG positive control: a valid 206 stays measured.
+        let media = finished(0, "206 301208 545357 0.552313")
+        XCTAssertEqual(media.outcome, .completed)
+        XCTAssertEqual(media.quality, .lowConfidence)
+        XCTAssertEqual(try XCTUnwrap(media.rateMbps), 4.362856, accuracy: 0.000001)
+    }
+
+    func testFailuresKeepKnownCodesAndNeverInventOne() {
+        let forbidden = finished(22, "403 0 0 0.090000")
+        XCTAssertEqual(forbidden.outcome, .httpFailure(403))
+        XCTAssertEqual(forbidden.httpStatus, 403)
+        XCTAssertEqual(forbidden.curlExitCode, 22)
+        XCTAssertNil(forbidden.rateMbps)
+        XCTAssertEqual(forbidden.summary, "Endpoint answered HTTP 403 (forbidden). Nothing was measured.")
+        XCTAssertEqual(finished(22, "416 0 0 0.1").summary, "Endpoint answered HTTP 416 (range not satisfiable). Nothing was measured.")
+        XCTAssertEqual(finished(22, "").outcome, .curlStopped(22))
+
+        let redirect = finished(0, "302 0 0 0.05")
+        XCTAssertEqual(redirect.outcome, .redirectRejected)
+        XCTAssertEqual(redirect.httpStatus, 302)
+        XCTAssertNil(redirect.bytes)
+
+        let partial = finished(18, "200 100 25549 0.01")
+        XCTAssertEqual(partial.outcome, .curlStopped(18))
+        XCTAssertEqual(partial.summary, "curl stopped with exit code 18 (partial transfer)")
+        XCTAssertNil(partial.rateMbps)
+        XCTAssertEqual(finished(99, "000 0 0 0").summary, "curl stopped with exit code 99. Reason unknown.")
+        XCTAssertNil(finished(99, "000 0 0 0").httpStatus)
+
+        XCTAssertEqual(finished(6, "000 0 0 0").outcome, .dnsFailure)
+        XCTAssertEqual(finished(7, "000 0 0 0").outcome, .connectFailure)
+        XCTAssertEqual(finished(60, "000 0 0 0").outcome, .tlsFailure)
+        XCTAssertEqual(finished(28, "200 4096 1000 4").outcome, .timedOut)
+        XCTAssertEqual(finished(63, "200 0 0 0").outcome, .byteLimitExceeded)
+        XCTAssertEqual(VPNDiagnostics.classify(.timedOut, upload: false, limit: 1_048_576).outcome, .timedOut)
+        XCTAssertEqual(VPNDiagnostics.classify(.failedToRun, upload: false, limit: 1_048_576).outcome, .processFailure)
+        XCTAssertEqual(finished(0, "204 0 0 0.01").outcome, .unexpectedResponse)
+        XCTAssertEqual(finished(0, "garbage").outcome, .unexpectedResponse)
+        XCTAssertEqual(finished(0, "200 1048575 9000 1.2", upload: true).outcome, .unexpectedResponse)
+        XCTAssertEqual(finished(0, "201 1048576 900000 1.2", upload: true).quality, .adequate)
+        XCTAssertEqual(VPNDiagnostics.curlFailure(22), "curl stopped with exit code 22 (HTTP error)")
+    }
+
+    func testReportKeepsSafeMetadataAndOldReportsStillDecode() throws {
+        var report = DiagnosticReport(connected: true)
+        report.record(finished(0, "200 1046 2672 0.391433"), upload: false)
+        XCTAssertNotNil(report.downloadMbps)
+        XCTAssertEqual(report.quality, .insufficient)
+        XCTAssertEqual(report.throughputMessage, "Transfer complete. Sample too small to estimate capacity.")
+        XCTAssertEqual(report.throughputListing, "0.02 Mbps (small sample)")
+        XCTAssertTrue(report.summary.contains("Measured payload: 1046 bytes (1.0 KiB)"))
+        XCTAssertTrue(report.summary.contains("HTTP status: 200"))
+        XCTAssertFalse(report.summary.contains("private detail"))
+
+        var failed = DiagnosticReport(connected: true)
+        failed.record(finished(22, "403 0 0 0.09"), upload: false)
+        XCTAssertEqual(failed.throughputMessage, "Transfer stopped at HTTP 403.")
+        XCTAssertEqual(failed.throughputListing, "HTTP 403")
+        XCTAssertTrue(failed.summary.contains("curl exit code: 22"))
+        var unknown = DiagnosticReport(connected: true)
+        unknown.record(finished(18, "200 100 1 0.01"), upload: false)
+        XCTAssertEqual(unknown.throughputMessage, "Measurement unavailable.")
+        XCTAssertEqual(unknown.throughputListing, "Unavailable")
+
+        // A v1.3.3 report has none of the new keys.
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(DiagnosticReport(connected: false))) as? [String: Any])
+        legacy["downloadMbps"] = 4.11
+        for key in ["httpStatus", "curlExitCode", "sampleQuality"] { legacy.removeValue(forKey: key) }
+        let decoded = try JSONDecoder().decode(DiagnosticReport.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(decoded.downloadMbps, 4.11)
+        XCTAssertNil(decoded.quality)
+        XCTAssertEqual(decoded.throughputListing, "4.11 Mbps")
+        var future = legacy
+        future["sampleQuality"] = "someday"
+        XCTAssertNil(try JSONDecoder().decode(DiagnosticReport.self, from: JSONSerialization.data(withJSONObject: future)).quality)
+    }
+
+    func testBinaryPayloadUnits() {
+        XCTAssertEqual(VPNDiagnostics.binaryBytes(1_023), "1023 bytes")
+        XCTAssertEqual(VPNDiagnostics.binaryBytes(301_208), "294.1 KiB")
+        XCTAssertEqual(VPNDiagnostics.binaryBytes(8_388_608), "8.00 MiB")
     }
 }
