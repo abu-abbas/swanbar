@@ -81,3 +81,46 @@ final class SwanBarLayoutTests: XCTestCase {
         XCTAssertEqual(AppearancePreference.allCases.map(\.title), ["System", "Light", "Dark"])
     }
 }
+
+final class DiagnosticsSelectionTests: XCTestCase {
+    private typealias Entry = DiagnosticsSelection.Entry
+    private let officeTest = Entry(id: UUID(), profileID: "office", test: "Connectivity")
+    private let homeTest = Entry(id: UUID(), profileID: "home", test: "Connectivity")
+    private let homeDownload = Entry(id: UUID(), profileID: "home", test: "Download")
+    private let officeUpload = Entry(id: UUID(), profileID: "office", test: "Upload")
+    private let officeOld = Entry(id: UUID(), profileID: "office", test: "Connectivity")
+
+    /// Newest first, as the history is stored.
+    private var history: [Entry] { [homeTest, homeDownload, officeUpload, officeTest, officeOld] }
+
+    func testOverviewUsesTheActiveProfilesNewestConnectivityTest() {
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .overview, entries: history, profileID: "office", selectedID: nil), officeTest)
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .connectivity, entries: history, profileID: "office", selectedID: nil), officeTest)
+    }
+
+    func testSwitchingProfilesSwitchesTheSummary() {
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .overview, entries: history, profileID: "home", selectedID: nil), homeTest)
+        XCTAssertNil(DiagnosticsSelection.visible(on: .overview, entries: history, profileID: "new", selectedID: nil))
+        XCTAssertNil(DiagnosticsSelection.visible(on: .throughput, entries: history, profileID: "new", selectedID: nil))
+    }
+
+    func testThroughputUsesTheActiveProfilesNewestTransfer() {
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .throughput, entries: history, profileID: "office", selectedID: nil), officeUpload)
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .throughput, entries: history, profileID: "home", selectedID: nil), homeDownload)
+    }
+
+    func testAnOldSelectedReportDoesNotLeakIntoTheSummaryPages() {
+        let selected = officeOld.id
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .history, entries: history, profileID: "office", selectedID: selected), officeOld)
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .export, entries: history, profileID: "office", selectedID: selected), officeOld)
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .overview, entries: history, profileID: "office", selectedID: selected), officeTest)
+        // History may show another profile's report; the summary pages never do.
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .export, entries: history, profileID: "office", selectedID: homeTest.id), homeTest)
+    }
+
+    func testHistoryFallsBackToTheNewestReport() {
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .history, entries: history, profileID: "office", selectedID: nil), homeTest)
+        XCTAssertEqual(DiagnosticsSelection.visible(on: .history, entries: history, profileID: "office", selectedID: UUID()), homeTest)
+        XCTAssertNil(DiagnosticsSelection.visible(on: .export, entries: [], profileID: "office", selectedID: nil))
+    }
+}

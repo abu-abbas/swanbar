@@ -113,3 +113,44 @@ nonisolated enum AppearancePreference: String, CaseIterable, Identifiable, Senda
         self = stored.flatMap(AppearancePreference.init(rawValue:)) ?? .system
     }
 }
+
+/// Which diagnostic report each Diagnostics page shows and copies.
+///
+/// Overview and Connectivity show the newest connectivity test of the active profile,
+/// Throughput its newest upload or download test. History and Export show the report
+/// picked in History (or the newest one), from any profile.
+nonisolated enum DiagnosticsSelection {
+    enum Page: String, CaseIterable, Identifiable, Sendable {
+        case overview, connectivity, throughput, history, export
+        var id: Self { self }
+    }
+
+    struct Entry: Equatable, Sendable {
+        let id: UUID
+        let profileID: String
+        let test: String
+    }
+
+    static let connectivityTest = "Connectivity"
+
+    static func latestConnectivity(_ entries: [Entry], profileID: String) -> Entry? {
+        entries.first { $0.profileID == profileID && $0.test == connectivityTest }
+    }
+
+    static func latestThroughput(_ entries: [Entry], profileID: String) -> Entry? {
+        entries.first { $0.profileID == profileID && $0.test != connectivityTest }
+    }
+
+    static func selected(_ entries: [Entry], id: UUID?) -> Entry? {
+        entries.first { $0.id == id } ?? entries.first
+    }
+
+    /// The report a page displays, which is also the one its Copy button copies.
+    static func visible(on page: Page, entries: [Entry], profileID: String, selectedID: UUID?) -> Entry? {
+        switch page {
+        case .overview, .connectivity: latestConnectivity(entries, profileID: profileID)
+        case .throughput: latestThroughput(entries, profileID: profileID)
+        case .history, .export: selected(entries, id: selectedID)
+        }
+    }
+}

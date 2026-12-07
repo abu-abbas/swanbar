@@ -18,28 +18,7 @@ struct VPNDiagnosticsView: View {
     @State private var page: Page? = .overview
     @State private var showsRawReport = true
 
-    enum Page: String, CaseIterable, Identifiable {
-        case overview, connectivity, throughput, history, export
-        var id: Self { self }
-        var title: String {
-            switch self {
-            case .overview: "Overview"
-            case .connectivity: "Connectivity"
-            case .throughput: "Throughput"
-            case .history: "History"
-            case .export: "Export"
-            }
-        }
-        var icon: String {
-            switch self {
-            case .overview: "gauge.with.dots.needle.33percent"
-            case .connectivity: "point.3.connected.trianglepath.dotted"
-            case .throughput: "arrow.up.arrow.down"
-            case .history: "clock.arrow.circlepath"
-            case .export: "square.and.arrow.up"
-            }
-        }
-    }
+    typealias Page = DiagnosticsSelection.Page
 
     private struct HistoryEntry: Codable, Identifiable {
         let profileID: String
@@ -56,16 +35,33 @@ struct VPNDiagnosticsView: View {
         selectedEntry?.report
     }
 
+    private func entry(_ pick: DiagnosticsSelection.Entry?) -> HistoryEntry? {
+        pick.flatMap { pick in history.first { $0.id == pick.id } }
+    }
+
+    private var selectionEntries: [DiagnosticsSelection.Entry] {
+        history.map { .init(id: $0.id, profileID: $0.profileID, test: $0.test) }
+    }
+
+    /// The report picked in History, or the newest one, from any profile.
     private var selectedEntry: HistoryEntry? {
-        history.first { $0.id == selected } ?? history.first
+        entry(DiagnosticsSelection.selected(selectionEntries, id: selected))
     }
 
+    /// The active profile's newest connectivity test.
     private var latestConnectivity: HistoryEntry? {
-        history.first { $0.test == "Connectivity" }
+        entry(DiagnosticsSelection.latestConnectivity(selectionEntries, profileID: vpn.activeProfileID))
     }
 
+    /// The active profile's newest upload or download test.
     private var latestThroughput: HistoryEntry? {
-        history.first { $0.test != "Connectivity" }
+        entry(DiagnosticsSelection.latestThroughput(selectionEntries, profileID: vpn.activeProfileID))
+    }
+
+    /// The report the current page shows; the footer copies exactly this one.
+    private var visibleEntry: HistoryEntry? {
+        entry(DiagnosticsSelection.visible(on: currentPage, entries: selectionEntries,
+                                           profileID: vpn.activeProfileID, selectedID: selected))
     }
 
     private var currentPage: Page { page ?? .overview }
@@ -132,20 +128,22 @@ struct VPNDiagnosticsView: View {
         .padding(.vertical, 14)
     }
 
-    /// Pinned below the scrolling page: the latest status and the redacted copy action.
+    /// Pinned below the scrolling page: the latest status and a copy of the report this page shows.
     private var pageFooter: some View {
         HStack(spacing: 12) {
             if let message {
                 Text(message).foregroundStyle(.secondary).lineLimit(2)
-            } else if let entry = history.first {
-                Text("Last run \(entry.report.date.formatted(.relative(presentation: .named)))")
+            } else if let entry = visibleEntry {
+                Text("\(entry.test) report from \(entry.report.date.formatted(date: .abbreviated, time: .shortened))")
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             } else {
-                Text("No reports yet.").foregroundStyle(.secondary)
+                Text("No report for this page yet.").foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Copy Redacted Report") { if let report { copy(report) } }
-                .disabled(report == nil)
+            Button("Copy Redacted Report") { if let entry = visibleEntry { copy(entry.report) } }
+                .disabled(visibleEntry == nil)
+                .help(visibleEntry.map { "Copies the \($0.test.lowercased()) report from \($0.report.date.formatted(date: .abbreviated, time: .standard))." } ?? "")
         }
         .font(.callout)
         .padding(.horizontal, 20)
@@ -178,6 +176,10 @@ struct VPNDiagnosticsView: View {
             }
             Section {
                 let latest = latestConnectivity?.report
+                if let latest {
+                    LabeledContent("Tested", value: latest.date.formatted(date: .abbreviated, time: .standard))
+                    LabeledContent("VPN at test time", value: latest.connected ? "Connected" : "Inactive")
+                }
                 HStack(spacing: 10) {
                     MetricTile(title: "Latency", value: MeasuredValue.milliseconds(latest?.latency))
                     MetricTile(title: "Packet loss", value: MeasuredValue.percent(latest?.loss))
@@ -187,11 +189,11 @@ struct VPNDiagnosticsView: View {
                 if let latest {
                     checkRows(latest)
                 } else {
-                    Text("Run Tests to check the gateway, DNS and internal services.")
+                    Text("No connectivity test for this profile yet. Run Tests checks the gateway, DNS and internal services.")
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Latest Connectivity Test")
+                Text("Latest Connectivity Test · \(vpn.profileName)")
             } footer: {
                 routeNote
             }
@@ -235,7 +237,7 @@ struct VPNDiagnosticsView: View {
                 }
             } else {
                 Section("Checks") {
-                    Text("No connectivity test has run yet.").foregroundStyle(.secondary)
+                    Text("No connectivity test for this profile yet.").foregroundStyle(.secondary)
                 }
             }
         }
@@ -284,11 +286,11 @@ struct VPNDiagnosticsView: View {
                     }
                     checkRows(result)
                 } else {
-                    Text("No throughput test has run yet. Tests only run when you start one.")
+                    Text("No throughput test for this profile yet. Tests only run when you start one.")
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Latest Result")
+                Text("Latest Result · \(vpn.profileName)")
             } footer: {
                 Text("Throughput is measured to the endpoint you choose; the route it took is not verified.")
                     .font(.caption)
@@ -537,6 +539,28 @@ struct VPNDiagnosticsView: View {
             } catch {
                 message = "Could not export the diagnostic report."
             }
+        }
+    }
+}
+
+private extension DiagnosticsSelection.Page {
+    var title: String {
+        switch self {
+        case .overview: "Overview"
+        case .connectivity: "Connectivity"
+        case .throughput: "Throughput"
+        case .history: "History"
+        case .export: "Export"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .overview: "gauge.with.dots.needle.33percent"
+        case .connectivity: "point.3.connected.trianglepath.dotted"
+        case .throughput: "arrow.up.arrow.down"
+        case .history: "clock.arrow.circlepath"
+        case .export: "square.and.arrow.up"
         }
     }
 }

@@ -18,7 +18,7 @@ For **Settings** (480 pt wide, initial 630 pt, minimum 400 pt) and **VPN Diagnos
 
 ## Menu bar popover (P1)
 
-- Popover is 340 pt wide and fits its content; it cannot be resized.
+- Popover is 340 pt wide, fits its content, cannot be resized and has a solid (not translucent) background in Light and Dark.
 - Profile selector shows the profile name above the VPN username on two lines, with a trailing chevron and no shield icon. Try a very long name and username: each line truncates on its own and the selector height stays the same. A profile without a username shows "No username set".
 - The whole selector opens the profile menu while disconnected and is locked while connecting, connected or disconnecting.
 - Disconnected: no traffic graph. Connected: separate down/up readings; the monochrome graph appears once real samples arrive.
@@ -31,6 +31,7 @@ For **Settings** (480 pt wide, initial 630 pt, minimum 400 pt) and **VPN Diagnos
 - Appearance: System, Light and Dark each apply at once and persist after relaunch.
 - Add/Edit Profile: fields, order, validation and actions unchanged (it now uses the 480 pt Settings width).
 - Diagnostics pages: Overview, Connectivity, Throughput, History, Export. Metrics that were not measured read "Not measured", never 0. Throughput still needs the endpoint and confirmation and never runs by itself.
+- Run a test on one profile, switch to another: Overview, Connectivity and Throughput show only the active profile's reports, with their test time and VPN state at test time. Copy Redacted Report copies the report the page shows (the footer names it); History and Export copy the report picked in History.
 
 ## Evidence for the PR
 
