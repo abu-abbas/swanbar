@@ -101,6 +101,21 @@ stop_fixture_app() {
   return 1
 }
 
+# The freshly bootstrapped helper can still hold the installation lock for
+# its own startup work right after setup. A user cannot start an update in
+# that moment; the CI request must not either.
+await_install_lock_free() {
+  install_lock=/var/run/io.github.abu-abbas.SwanBar.install.lock
+  for i in {1..120}; do
+    if ! sudo test -e "$install_lock"; then return; fi
+    holder="$(sudo cat "$install_lock" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$holder" =~ ^[0-9]+$ ]] && ! sudo kill -0 "$holder" 2>/dev/null; then return; fi
+    sleep 0.25
+  done
+  echo "The installation lock stayed held by: $(ps -o pid=,command= -p "$holder" 2>/dev/null || echo "$holder")" >&2
+  return 1
+}
+
 if [ "$scenario" = legacy ]; then
   legacy="$PWD/build/legacy-source"
   test "$(git -C "$legacy" rev-parse HEAD)" = cc69afabe3e8e66dbe7c2c6962a2a714f4ea46b8
@@ -124,6 +139,7 @@ if [ "$scenario" = legacy ]; then
   xcrun swiftc "$work/legacy-fail.swift" -o "$work/legacy-failure/SwanBar.app/Contents/MacOS/SwanBar"
   codesign --force --sign - --options runtime "$work/legacy-failure/SwanBar.app"
   release "$work/legacy-failure/SwanBar.app" 1.2.3 101 "$work/legacy-failed-request"
+  await_install_lock_free
   open -n -a "$installed" --args "--ota-ci-request=$work/legacy-failed-request"
   for i in {1..240}; do
     if [ -s "$work/legacy-failed-request/legacy-result" ]; then break; fi
@@ -149,6 +165,7 @@ if [ "$scenario" = legacy ]; then
 
   # The app drives the legacy installer and terminates itself after its call
   # returns. No CI signal stands in for the old Settings termination path.
+  await_install_lock_free
   open -n -a "$installed" --args "--ota-ci-request=$work/request"
   for i in {1..240}; do
     if [ -s "$work/request/legacy-result" ]; then break; fi
