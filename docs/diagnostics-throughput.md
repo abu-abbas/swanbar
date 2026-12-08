@@ -28,10 +28,11 @@ Reproduced with the exact production arguments against the loopback fixture
 
 So a small HTTP 200 JSON that ignores Range is **not** rejected by curl or by the old
 success checks. The owner's failed run (0.1 s, "No qualitative result") therefore ended
-with an unnamed nonzero curl exit. The fast end after a working TLS connection to the
-same host fits exit 22 best, meaning that request got an HTTP error status, but exit 16,
-18, 52, 56 or 92 would have shown the same message. The exact code of that run was never
-recorded, so it remains unknown; this change records it from now on.
+with a nonzero curl exit that v1.3.3 did not name. The loopback tests reproduce that
+class of error, not that historical request: exit 22 (an HTTP error status), 16, 18, 52,
+56 or 92 would all have shown the same message, and a fast failure alone does not show
+which. The exit code and status of that run were never recorded, so its cause remains
+unattributed until a real run on this build records them.
 
 ## What changed
 
@@ -40,7 +41,9 @@ recorded, so it remains unknown; this change records it from now on.
   limit, curl stopped (with its exit code and curl's documented meaning when known),
   curl could not run, or unsupported limits. Cancellation still discards the run.
 - The HTTP status and curl exit code are kept when known and never invented. A status
-  of `000` (no response) is not kept.
+  of `000` (no response) is not kept. Exit 22 is reported as an HTTP failure only when
+  curl recorded a 4xx or 5xx status; otherwise it stays "curl stopped with exit code 22.
+  Reason unknown."
 - Reports store `httpStatus`, `curlExitCode` and `sampleQuality`. All are optional, so
   history saved by earlier versions still decodes. Nothing from stderr, headers or the
   body is read, and the URL is still never stored.
@@ -68,5 +71,13 @@ Rules (`SampleQuality`):
 - **Low confidence** under 1 MiB or under 1 s.
 - **Adequate** from 1 MiB and 1 s.
 
-These describe how much a single transfer says. Even an adequate sample is a rate to one
+These thresholds are heuristic quality labels chosen from TCP slow start and the
+evidence above, not a validated estimate of tunnel capacity. They describe how much a
+single transfer says. Even an adequate sample is a rate to one
 endpoint, not the VPN's capacity, and the route it took is still unverified.
+
+## Unrelated CI change
+
+`ci/build-vpn-gateway.sh` now pins `linux-virt=6.18.67-r0`. Alpine stopped serving
+6.18.66-r0, so the isolated VPN test gateway could not be built. This only affects the CI
+gateway image, not the app, helper or engine.
