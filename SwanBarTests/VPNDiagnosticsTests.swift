@@ -116,6 +116,12 @@ final class VPNDiagnosticsTests: XCTestCase {
         XCTAssertEqual(forbidden.summary, "Endpoint answered HTTP 403 (forbidden). Nothing was measured.")
         XCTAssertEqual(finished(22, "416 0 0 0.1").summary, "Endpoint answered HTTP 416 (range not satisfiable). Nothing was measured.")
         XCTAssertEqual(finished(22, "").outcome, .curlStopped(22))
+        let oddStatus = finished(22, "200 0 0 0.1")
+        XCTAssertEqual(oddStatus.outcome, .curlStopped(22))
+        XCTAssertEqual(oddStatus.httpStatus, 200)
+        XCTAssertEqual(oddStatus.curlExitCode, 22)
+        XCTAssertEqual(finished(22, "302 0 0 0.1").outcome, .curlStopped(22))
+        XCTAssertEqual(finished(22, "000 0 0 0.1").outcome, .curlStopped(22))
 
         let redirect = finished(0, "302 0 0 0.05")
         XCTAssertEqual(redirect.outcome, .redirectRejected)
@@ -140,7 +146,7 @@ final class VPNDiagnosticsTests: XCTestCase {
         XCTAssertEqual(finished(0, "garbage").outcome, .unexpectedResponse)
         XCTAssertEqual(finished(0, "200 1048575 9000 1.2", upload: true).outcome, .unexpectedResponse)
         XCTAssertEqual(finished(0, "201 1048576 900000 1.2", upload: true).quality, .adequate)
-        XCTAssertEqual(VPNDiagnostics.curlFailure(22), "curl stopped with exit code 22 (HTTP error)")
+        XCTAssertEqual(VPNDiagnostics.curlFailure(22), "curl stopped with exit code 22. Reason unknown.")
     }
 
     func testReportKeepsSafeMetadataAndOldReportsStillDecode() throws {

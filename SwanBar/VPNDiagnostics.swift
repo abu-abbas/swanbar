@@ -158,11 +158,11 @@ nonisolated enum TransferOutcome: Equatable, Sendable {
     }
 
     /// curl's documented meanings for exit statuses a bounded HTTPS transfer can end with.
+    /// Exit 22 is left out: with a recorded 4xx or 5xx it is an HTTP failure, and without one its cause is unknown.
     static func curlMeaning(of code: Int32) -> String {
         switch code {
         case 16: " (HTTP/2 framing error)"
         case 18: " (partial transfer)"
-        case 22: " (HTTP error)"
         case 23: " (write error)"
         case 52: " (empty reply)"
         case 55: " (send failed)"
@@ -502,7 +502,8 @@ nonisolated enum VPNDiagnostics {
         case 0: outcome = .completed
         case 6: outcome = .dnsFailure
         case 7: outcome = .connectFailure
-        case 22: outcome = status.map { TransferOutcome.httpFailure($0) } ?? TransferOutcome.curlStopped(22)
+        // With --fail, exit 22 is an HTTP failure only when curl recorded a 4xx or 5xx status.
+        case 22: outcome = status.flatMap { (400...599).contains($0) ? TransferOutcome.httpFailure($0) : nil } ?? .curlStopped(22)
         case 28: outcome = .timedOut
         case 35, 51, 58, 59, 60, 77, 83, 90, 91: outcome = .tlsFailure
         case 63: outcome = .byteLimitExceeded
