@@ -206,7 +206,7 @@ struct VPNDiagnosticsView: View {
     private var connectivity: some View {
         Form {
             Section {
-                TextField("Optional Internet HTTPS endpoint", text: $internetEndpoint)
+                EndpointField(title: "Optional Internet HTTPS endpoint", text: $internetEndpoint)
                     .disabled(task != nil)
             } header: {
                 Text("Options")
@@ -249,7 +249,8 @@ struct VPNDiagnosticsView: View {
     private var throughputPage: some View {
         Form {
             Section("Throughput") {
-                TextField("Authorized HTTPS endpoint", text: $endpoint)
+                EndpointField(title: "Authorized HTTPS endpoint", text: $endpoint)
+                    .disabled(task != nil)
                 Toggle("Measure upload (HTTPS PUT)", isOn: $upload).disabled(task != nil)
                 Stepper("Time limit: \(seconds) s", value: $seconds, in: 4...20)
                 if !upload {
@@ -278,8 +279,16 @@ struct VPNDiagnosticsView: View {
                         LabeledContent("Download", value: MeasuredValue.megabitsPerSecond(result.downloadMbps)).monospacedDigit()
                     }
                     if let bytes = result.transferredBytes {
-                        LabeledContent("Measured payload",
-                                       value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary))
+                        LabeledContent("Measured payload", value: VPNDiagnostics.binaryBytes(bytes)).monospacedDigit()
+                    }
+                    if let quality = result.quality {
+                        LabeledContent("Sample", value: quality.label)
+                    }
+                    if let status = result.httpStatus {
+                        LabeledContent("HTTP status", value: String(status)).monospacedDigit()
+                    }
+                    if let exitCode = result.curlExitCode {
+                        LabeledContent("curl exit code", value: String(exitCode)).monospacedDigit()
                     }
                     if let duration = result.durationSeconds {
                         LabeledContent("Duration", value: String(format: "%.1f s", duration)).monospacedDigit()
@@ -292,7 +301,7 @@ struct VPNDiagnosticsView: View {
             } header: {
                 Text("Latest Result · \(vpn.profileName)")
             } footer: {
-                Text("Throughput is measured to the endpoint you choose; the route it took is not verified.")
+                Text("Throughput is measured to the endpoint you choose; the route it took is not verified. Transfers under 64 KiB, or under 1 MiB or 1 s, are labelled because setup and server time dominate them.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -459,10 +468,8 @@ struct VPNDiagnosticsView: View {
         case "Connectivity":
             if report.checks.contains(where: { $0.name == "Quick test deadline" }) { return "Partial results" }
             return report.latency.map { "Latency \(MeasuredValue.milliseconds($0))" } ?? "\(report.checks.count) checks"
-        case "Upload":
-            return report.uploadMbps.map { MeasuredValue.megabitsPerSecond($0) } ?? "Unavailable"
         default:
-            return report.downloadMbps.map { MeasuredValue.megabitsPerSecond($0) } ?? "Unavailable"
+            return report.throughputListing
         }
     }
 
@@ -490,10 +497,8 @@ struct VPNDiagnosticsView: View {
             var result = DiagnosticReport(connected: connected)
             let started = ContinuousClock.now
             let measurement = try await VPNDiagnostics.transfer(url, upload: uploading, seconds: timeLimit, mebibytes: byteLimit)
-            result.transferredBytes = measurement.bytes
             result.durationSeconds = VPNDiagnostics.elapsed(since: started)
-            if uploading { result.uploadMbps = measurement.rate } else { result.downloadMbps = measurement.rate }
-            result.checks.append(.init(name: uploading ? "Upload" : "Download", outcome: measurement.outcome))
+            result.record(measurement, upload: uploading)
             return result
         }
     }
@@ -512,7 +517,7 @@ struct VPNDiagnosticsView: View {
                 if test == "Connectivity" {
                     message = result.latency == nil || result.checks.contains { $0.name == "Quick test deadline" } ? "Finished with partial results." : "Connectivity checks finished."
                 } else {
-                    message = result.downloadMbps == nil && result.uploadMbps == nil ? "Measurement unavailable." : "Measurement complete."
+                    message = result.throughputMessage
                 }
                 selected = result.id
             } catch is CancellationError {
@@ -562,6 +567,30 @@ private extension DiagnosticsSelection.Page {
         case .history: "clock.arrow.circlepath"
         case .export: "square.and.arrow.up"
         }
+    }
+}
+
+/// An HTTPS endpoint: its label on its own line, then a field the full width of the row, so a
+/// long URL scrolls inside the field instead of running into the label.
+private struct EndpointField: View {
+    let title: String
+    @Binding var text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+            TextField(title, text: $text, prompt: Text(verbatim: "https://"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .frame(maxWidth: .infinity)
+            if !text.isEmpty && VPNDiagnostics.throughputURL(text) == nil {
+                Text("Use an HTTPS URL without a user name, query or fragment.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

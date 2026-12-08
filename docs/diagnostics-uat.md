@@ -13,3 +13,17 @@ the test, and remove the uploaded fixture when finished.
 - [ ] Inspect and clear local history. Copy and export text, Markdown and JSON. Verify exported reports omit profile names, credentials, hostnames, addresses and local paths.
 - [ ] Verify the popover, profile selection and Software Update link in Light and Dark appearances. Check that the update link appears after an authenticated, compatible update check and opens the update section.
 - [ ] Repeat the [icon migration checks](icon-migration-uat.md) using v1.1.0 as the predecessor when testing a production OTA upgrade.
+
+## Throughput results and endpoint field (issue #21)
+
+Run on a physical Mac connected to the VPN, with endpoints you are authorized to test. Download mode, 12 s, 8 MiB unless noted.
+
+- [ ] Small JSON API that answers 200 (the endpoint from issue #21 if you authorize it): the result reads "Transfer complete (HTTP 200)", shows the rate and payload in bytes or KiB, Sample reads "Too small to estimate capacity (under 64 KiB)", and the footer says the sample is too small. History lists the rate with "(small sample)".
+- [ ] Media endpoint that answers 206 (the JPEG from issue #21 if you authorize it): rate comparable to terminal curl, HTTP status 206, payload in KiB, Sample reads low confidence when under 1 MiB or 1 s.
+- [ ] An endpoint that answers 401, 403 or 404: the result names the status, HTTP status and curl exit code 22 appear, no rate is shown and History lists "HTTP 403" (or the status seen).
+- [ ] An endpoint that redirects (for example the http-to-https or trailing-slash form of a URL): the result says redirects aren't followed.
+- [ ] Disconnect the VPN and test an internal-only endpoint: DNS or connect failure is named instead of "No qualitative result".
+- [ ] Cancel a transfer in progress: no result is saved and the footer says diagnostics were cancelled.
+- [ ] Throughput and Connectivity: the endpoint label sits on its own line above a full-width field. Paste a URL over 150 characters: the field scrolls, the label stays readable, nothing is clipped. Check Light and Dark, resize the window's height, and confirm its width stays fixed.
+- [ ] An invalid entry (http, a query, a fragment or a user name) shows the one-line hint under the field and keeps the test button disabled.
+- [ ] Copy Redacted Report and Export: they include HTTP status, curl exit code and Sample lines, and still omit the URL, host, profile name and any response text. Reports saved by v1.3.3 still open in History.
