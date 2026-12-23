@@ -110,7 +110,15 @@ struct MenuBarView: View {
             Banner(tone: .error) { BannerText(credentialProblem) }
         }
         if let error = viewModel.lastErrorMessage, viewModel.credentialAccessMessage == nil {
-            Banner(tone: .error) { BannerText(error) }
+            Banner(tone: .error) {
+                // Capped as a backstop: a long error must never push Quit off the screen.
+                // The full text is behind Error Details.
+                BannerText(error, lineLimit: 6)
+                if viewModel.lastErrorDetails != nil {
+                    Button("Error Details…") { viewModel.showLastErrorDetails() }
+                        .controlSize(.small)
+                }
+            }
         }
         if let updateRecovery = viewModel.updateRecoveryMessage {
             Banner(tone: .warning) {
@@ -342,11 +350,16 @@ private struct Banner<Content: View>: View {
 /// Banner text wraps fully and can be selected and copied.
 private struct BannerText: View {
     let text: String
-    init(_ text: String) { self.text = text }
+    let lineLimit: Int?
+    init(_ text: String, lineLimit: Int? = nil) {
+        self.text = text
+        self.lineLimit = lineLimit
+    }
 
     var body: some View {
         Text(verbatim: text)
             .font(.caption)
+            .lineLimit(lineLimit)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)

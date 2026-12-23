@@ -20,7 +20,10 @@ nonisolated enum DiagnosticsLogger {
             .appendingPathComponent("Logs/SwanBar", isDirectory: true)
     }
 
-    static func write(_ contents: String, in directory: URL = defaultDirectory, date: Date = Date()) throws -> URL {
+    /// `prefix` names the kind of log ("diagnostic" for a capture, "connect-failure" for
+    /// the engine log of a failed connect). Each kind keeps its own newest `maxLogs`, so
+    /// repeated failed connects never push out a capture the user saved.
+    static func write(_ contents: String, in directory: URL = defaultDirectory, date: Date = Date(), prefix: String = "diagnostic") throws -> URL {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // Tighten a folder an earlier version created with default permissions.
@@ -30,20 +33,20 @@ nonisolated enum DiagnosticsLogger {
         formatter.formatOptions = [.withFullDate, .withTime]
         let timestamp = formatter.string(from: date).replacingOccurrences(of: ":", with: "-")
 
-        let url = directory.appendingPathComponent("diagnostic-\(timestamp).log")
+        let url = directory.appendingPathComponent("\(prefix)-\(timestamp).log")
         try SecretFile.store(contents, atPath: url.path)
-        prune(directory, keeping: maxLogs)
+        prune(directory, keeping: maxLogs, prefix: prefix)
         return url
     }
 
     /// Older logs are removed so the folder doesn't grow with every capture.
     static let maxLogs = 20
 
-    /// Keeps the newest `count` diagnostic logs (by name, which starts with the time).
-    static func prune(_ directory: URL, keeping count: Int) {
+    /// Keeps the newest `count` logs of one kind (by name, which ends with the time).
+    static func prune(_ directory: URL, keeping count: Int, prefix: String = "diagnostic") {
         let fileManager = FileManager.default
         guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
-        let logs = names.filter { $0.hasPrefix("diagnostic-") && $0.hasSuffix(".log") }.sorted()
+        let logs = names.filter { $0.hasPrefix("\(prefix)-") && $0.hasSuffix(".log") }.sorted()
         for name in logs.dropLast(count) {
             try? fileManager.removeItem(at: directory.appendingPathComponent(name))
         }
