@@ -78,6 +78,7 @@ endpoint, not the VPN's capacity, and the route it took is still unverified.
 
 ## Unrelated CI change
 
-`ci/build-vpn-gateway.sh` now pins `linux-virt=6.18.70-r0` (raised from 6.18.67-r0 on
-23 December 2026, and from 6.18.66-r0 before that). Alpine stops serving older kernel builds, so the isolated VPN test gateway could not be built. This only affects the CI
+`ci/build-vpn-gateway.sh` pins `linux-virt` to the 6.18 series (`linux-virt~6.18`) and logs the
+build it installed. Exact pins (6.18.66-r0, 6.18.67-r0, 6.18.70-r0) each stopped working when
+Alpine 3.23 published a newer build, so the isolated VPN test gateway could not be built. This only affects the CI
 gateway image, not the app, helper or engine.
