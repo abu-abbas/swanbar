@@ -17,12 +17,6 @@ concurrency:
 # SwanBar targets macOS 27, so every job needs Xcode 27 (macOS 27 SDK). GitHub's `xcode-27`
 # image runs macOS 27 with Xcode 27 on Apple silicon. Homebrew on the runner is used only
 # to set up test conditions, never by the engine or the app.
-#
-# The macOS jobs run one after another. GitHub hands this repository `xcode-27` runners one at a
-# time: jobs that waited in parallel were dropped after 15 minutes ("not acquired by Runner"),
-# four CI runs in a row in December 2026. Each job in the chain waits for the one before it
-# whatever that one's result, so one failure still lets the later checks report; a job is only
-# skipped when something it needs (engine, test gateway, app) didn't build.
 jobs:
   build-and-test:
     name: Build and test
@@ -64,8 +58,6 @@ jobs:
 
   engine:
     name: Engine (build, dependency check, SBOM, CVE scan)
-    needs: build-and-test
-    if: ${{ !cancelled() }}
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v6
@@ -157,8 +149,7 @@ jobs:
 
   sanitizers:
     name: Engine under ASan/UBSan (IKEv1 negotiation)
-    needs: [engine, vpn-gateway, app]
-    if: ${{ !cancelled() && needs.engine.result == 'success' && needs.vpn-gateway.result == 'success' }}
+    needs: [engine, vpn-gateway]
     runs-on: xcode-27
     env:
       SWANBAR_CI_DIRECT_LINK: "1"
@@ -240,8 +231,7 @@ jobs:
 
   vpn-data-plane:
     name: Production VPN data plane (macOS IPsec)
-    needs: [engine, vpn-gateway, sanitizers]
-    if: ${{ !cancelled() && needs.engine.result == 'success' && needs.vpn-gateway.result == 'success' }}
+    needs: [engine, vpn-gateway]
     runs-on: xcode-27
     env:
       SWANBAR_CI_DIRECT_LINK: "1"
@@ -263,8 +253,7 @@ jobs:
 
   vpn-gateway-rekey:
     name: Diagnostic VPN data plane (gateway-initiated rekey)
-    needs: [engine, vpn-gateway, vpn-data-plane]
-    if: ${{ !cancelled() && needs.engine.result == 'success' && needs.vpn-gateway.result == 'success' }}
+    needs: [engine, vpn-gateway]
     runs-on: xcode-27
     env:
       SWANBAR_CI_DIRECT_LINK: "1"
@@ -273,8 +262,7 @@ jobs:
 
   vpn-natt:
     name: Diagnostic VPN data plane (UDP-encapsulated ESP)
-    needs: [engine, vpn-gateway, vpn-gateway-rekey]
-    if: ${{ !cancelled() && needs.engine.result == 'success' && needs.vpn-gateway.result == 'success' }}
+    needs: [engine, vpn-gateway]
     runs-on: xcode-27
     env:
       SWANBAR_CI_DIRECT_LINK: "1"
@@ -309,12 +297,10 @@ jobs:
 
   install:
     name: Install (${{ matrix.scenario }})
-    needs: [app, vpn-natt]
-    if: ${{ !cancelled() && needs.app.result == 'success' }}
+    needs: app
     runs-on: xcode-27
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         scenario: [clean, upgrade, quarantine]
     steps:
@@ -332,13 +318,11 @@ jobs:
 
   ota-install:
     name: Secure OTA lifecycle (${{ matrix.scenario }})
-    needs: [app, install]
-    if: ${{ !cancelled() && needs.app.result == 'success' }}
+    needs: app
     runs-on: xcode-27
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         scenario: [startup, recovery, gatekeeper, legacy]
     steps:
