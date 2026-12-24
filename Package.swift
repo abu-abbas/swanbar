@@ -25,6 +25,7 @@ let package = Package(
                 "SecretFile.swift",
                 "DiagnosticsLogger.swift",
                 "VPNDiagnostics.swift",
+                "ConnectFailure.swift",
                 "ProcessRunner.swift",
                 "SplitDNS.swift",
                 "InstallationVerifier.swift",

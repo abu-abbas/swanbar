@@ -43,7 +43,16 @@ final class VPNViewModel {
     var uploadBytesPerSecond: Double = 0
     var downloadBytesPerSecond: Double = 0
     var trafficHistory: [TrafficSample] = []
-    var lastErrorMessage: String?
+    /// Short enough for the popover banner. Setting it clears `lastErrorDetails`; use
+    /// `showError(_:prefix:)` for an error whose full text may be long.
+    var lastErrorMessage: String? {
+        didSet { lastErrorDetails = nil; lastErrorLogURL = nil }
+    }
+    /// The full text of the last error when the banner shows only a summary of it,
+    /// shown by Error Details. Usernames, local ID and gateway are redacted.
+    private(set) var lastErrorDetails: String?
+    /// Where that full text was saved, under ~/Library/Logs/SwanBar.
+    private(set) var lastErrorLogURL: URL?
     var connectSteps: [ConnectStep] = []
     var softwareUpdateNavigationRequest = UUID()
     var verifiedUpdate: OTADownload.Candidate?
@@ -287,10 +296,20 @@ final class VPNViewModel {
 
     func showEngineInstallError() {
         guard let details = engineInstallErrorDetails else { return }
+        showDetailsAlert(title: "VPN Engine Setup Error",
+                         message: engineMessage ?? "SwanBar couldn’t set up the VPN engine.",
+                         details: details,
+                         copyTitle: "Copy Error",
+                         logURL: nil)
+    }
+
+    /// A scrollable, selectable view of a long error, with Copy and, when it was saved,
+    /// Show in Finder.
+    private func showDetailsAlert(title: String, message: String, details: String, copyTitle: String, logURL: URL?) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "VPN Engine Setup Error"
-        alert.informativeText = engineMessage ?? "SwanBar couldn’t set up the VPN engine."
+        alert.messageText = title
+        alert.informativeText = message
 
         let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 540, height: 230))
         scrollView.hasVerticalScroller = true
@@ -306,11 +325,19 @@ final class VPNViewModel {
         scrollView.documentView = textView
         alert.accessoryView = scrollView
         alert.addButton(withTitle: "Close")
-        alert.addButton(withTitle: "Copy Error")
+        alert.addButton(withTitle: copyTitle)
+        if logURL != nil {
+            alert.addButton(withTitle: "Show in Finder")
+        }
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn {
+        switch alert.runModal() {
+        case .alertSecondButtonReturn:
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(details, forType: .string)
+        case .alertThirdButtonReturn:
+            if let logURL { NSWorkspace.shared.activateFileViewerSelecting([logURL]) }
+        default:
+            break
         }
     }
 
@@ -486,7 +513,11 @@ final class VPNViewModel {
                 connectionDetails = details
             } catch {
                 credentialAccessMessage = VPNKeychainError.connectionMessage(for: error)
-                lastErrorMessage = credentialAccessMessage == nil ? String(describing: error) : "Keychain access failed"
+                if credentialAccessMessage == nil {
+                    showError(String(describing: error), profile: profile, savesLog: true)
+                } else {
+                    lastErrorMessage = "Keychain access failed"
+                }
                 state = .disconnected
             }
         }
@@ -506,14 +537,38 @@ final class VPNViewModel {
                 markDisconnected(message: nil)
             } catch {
                 if await controller.isTunnelEstablished(profile: profile) {
-                    lastErrorMessage = "Couldn't disconnect: \(error)"
+                    showError(String(describing: error), prefix: "Couldn't disconnect: ", profile: profile)
                     state = .connected
                     startPolling()
                 } else {
-                    markDisconnected(message: "Disconnected, but: \(error)")
+                    markDisconnected(message: nil)
+                    showError(String(describing: error), prefix: "Disconnected, but: ", profile: profile)
                 }
             }
         }
+    }
+
+    /// Puts a short message in the banner and keeps a long error's full text (redacted)
+    /// for Error Details, so a long engine log never grows the popover past the screen.
+    /// With `savesLog`, the full text is also written to ~/Library/Logs/SwanBar.
+    private func showError(_ text: String, prefix: String = "", profile: VPNProfile, savesLog: Bool = false) {
+        let presentation = ErrorPresentation.make(text, prefix: prefix)
+        lastErrorMessage = presentation.message
+        guard let details = presentation.details else { return }
+        let redacted = DiagnosticsRedactor.redact(details, profile: profile)
+        lastErrorDetails = redacted
+        if savesLog {
+            lastErrorLogURL = try? DiagnosticsLogger.write(redacted, prefix: "connect-failure")
+        }
+    }
+
+    func showLastErrorDetails() {
+        guard let details = lastErrorDetails else { return }
+        showDetailsAlert(title: "Connection Error Details",
+                         message: lastErrorMessage ?? "SwanBar couldn’t connect.",
+                         details: details,
+                         copyTitle: "Copy Log",
+                         logURL: lastErrorLogURL)
     }
 
     private func markDisconnected(message: String?) {

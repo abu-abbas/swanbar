@@ -2,7 +2,10 @@
 # Run inside the Alpine build container. The initramfs runs directly in QEMU.
 set -eu
 set -o pipefail
-apk add --no-cache busybox-extras cpio iproute2 kmod linux-virt=6.18.67-r0 strongswan=5.9.14-r3
+# The kernel is pinned to the 6.18 series, not one build: Alpine 3.23 serves only the newest
+# linux-virt build, so an exact pin broke this job every time Alpine published a new one.
+apk add --no-cache busybox-extras cpio iproute2 kmod 'linux-virt~6.18' strongswan=5.9.14-r3
+apk info -v linux-virt strongswan
 cp /src/vpn-gateway-init.sh /init
 chmod 755 /init
 
